@@ -1,0 +1,792 @@
+// H11: split-P persistent forward as cta_group::2 CTA pairs over two q-heads of one GQA group.
+//
+// A cluster of 2 CTAs (one CTA pair) owns the same 128 query rows of two adjacent q-heads
+// (hq0 = kvh * G + 2 * i, hq0 + 1; G even) and the same key range, so the masks are identical.
+// The leader (rank 0) issues M = 256 UMMAs; each CTA keeps its own rows' TMEM (O 128 | S 64 |
+// P 32 | Q dims 0..63 32, the split-P layout of PipeForwardPersistentKernel, so 2 CTAs/SM fit):
+//   S  = Q K^T : A = own Q (k-steps 0..3 from TMEM, 4..7 SMEM), B = K, N = 64 keys: CTA r stages
+//                keys 32 r .. 32 r + 31 (both 64-dim slabs, 8 KB per stage).
+//   O += P V   : A = own P (TMEM), B = V, N = 128 dims: CTA r stages dims 64 r .. 64 r + 63 of
+//                the 64 keys (one slab, 8 KB per stage).
+// So each CTA loads half of K and half of V per 64-key step (the pair shares them) and the SMEM
+// operand port reads per CTA and step drop from 640 to 384 cycles' worth against 512 MMA cycles.
+// Measured (CI J237 vs the 1-CTA split-P body): bbq_mean_fwd 1.027x by time / 1.023x per clock,
+// bbq_tail_b1_fwd 1.029x / 1.033x; full_32k_fwd 1.047x by time but 0.984x per clock: on full_32k
+// the gain is a higher sustained SM clock (fewer SMEM/TMA bytes, lower power), not fewer cycles.
+// With the softmax removed (timing probe) the pair runs 1.07 / 3.30 ms (bbq_mean / full): the
+// softmax chain, not the operand port, is the critical path now.
+//
+// Synchronization: barriers the MMA waits on live in the leader (TMA .cta_group::2 completes
+// bytes there; softmax warps of both CTAs arrive there, one elected lane per warp); MMA commits
+// multicast to the same barrier offset in both CTAs, so every other wait is CTA-local. The
+// leader's producer claims work tiles and writes them into both CTAs' tile rings.
+// Determinism: each (b, qt, hq) output tile has one writer; the k-order of every MMA is fixed.
+#pragma once
+
+#include "flash_sca/native/umma_fwd_pipe.cuh"
+
+namespace xattn::ops::flash_sca_native {
+namespace umma {
+namespace fwdpipe {
+namespace pair2 {
+
+// ---------------------------------------------------------------- 2-SM primitives
+__device__ __forceinline__ uint32_t ClusterRank() {
+  uint32_t r;
+  asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r));
+  return r;
+}
+__device__ __forceinline__ void ClusterSync() {
+  asm volatile(
+      "barrier.cluster.arrive.release.aligned;\n\t"
+      "barrier.cluster.wait.acquire.aligned;" ::: "memory");
+}
+__device__ __forceinline__ uint32_t Mapa(uint32_t addr, uint32_t rank) {
+  uint32_t r;
+  asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r) : "r"(addr), "r"(rank));
+  return r;
+}
+__device__ __forceinline__ void ArriveCluster(uint32_t cluster_addr) {
+  // Default semantics (CUTLASS ClusterBarrier::arrive(cta_id)): .release.cluster would also wait
+  // for the thread's in-flight global loads (w03, M86); TMEM hand-offs are ordered by
+  // tcgen05.wait + fence::before_thread_sync. Measured: the .release.cluster form made the
+  // kernel 2.05x slower (J224: bbq_mean_fwd 2.65 -> 1.29 ms).
+  asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" ::"r"(cluster_addr) : "memory");
+}
+// Release form, for the tile ring: the peer reads what st.shared::cluster wrote before it.
+__device__ __forceinline__ void ArriveClusterRelease(uint32_t cluster_addr) {
+  asm volatile("mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];" ::"r"(cluster_addr)
+               : "memory");
+}
+__device__ __forceinline__ void StCluster(uint32_t cluster_addr, uint32_t v) {
+  asm volatile("st.shared::cluster.u32 [%0], %1;" ::"r"(cluster_addr), "r"(v) : "memory");
+}
+// Parity wait with cluster-scope acquire: for barriers completed by the peer CTA, multicast
+// commits or remote arrivals.
+__device__ __forceinline__ void WaitC(uint32_t mbar, uint32_t phase) {
+  asm volatile(
+      "{\n\t"
+      ".reg .pred P;\n\t"
+      "LAB_WAITC_%=:\n\t"
+      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 P, [%0], %1;\n\t"
+      "@!P bra.uni LAB_WAITC_%=;\n\t"
+      "}\n" ::"r"(mbar),
+      "r"(phase)
+      : "memory");
+}
+__device__ __forceinline__ void TmaLoad4D2(void* dst, const CUtensorMap* map, uint32_t mbar_cluster,
+                                           int c0, int c1, int c2, int c3) {
+  asm volatile(
+      "cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes.cta_group::2"
+      " [%0], [%1, {%3, %4, %5, %6}], [%2];" ::"r"(SmemAddr(dst)),
+      "l"(reinterpret_cast<uint64_t>(map)), "r"(mbar_cluster), "r"(c0), "r"(c1), "r"(c2), "r"(c3)
+      : "memory");
+}
+__device__ __forceinline__ void MmaSs2(uint32_t d, uint64_t a, uint64_t b, uint32_t idesc,
+                                       uint32_t acc) {
+  asm volatile(
+      "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %4, 0;\n\t"
+      "tcgen05.mma.cta_group::2.kind::f16 [%0], %1, %2, %3, p;\n\t}\n" ::"r"(d),
+      "l"(a), "l"(b), "r"(idesc), "r"(acc));
+}
+__device__ __forceinline__ void MmaTs2(uint32_t d, uint32_t a, uint64_t b, uint32_t idesc,
+                                       uint32_t acc) {
+  asm volatile(
+      "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %4, 0;\n\t"
+      "tcgen05.mma.cta_group::2.kind::f16 [%0], [%1], %2, %3, p;\n\t}\n" ::"r"(d),
+      "r"(a), "l"(b), "r"(idesc), "r"(acc));
+}
+// Multicast commit: one arrive on the barrier at this offset in both CTAs of the pair.
+__device__ __forceinline__ void Commit2(uint32_t mbar) {
+  asm volatile(
+      "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64"
+      " [%0], %1;" ::"r"(mbar),
+      "h"(static_cast<uint16_t>(3))
+      : "memory");
+}
+__device__ __forceinline__ void CopyQ2(uint32_t taddr, uint64_t sdesc) {
+  asm volatile("tcgen05.cp.cta_group::2.128x256b [%0], %1;" ::"r"(taddr), "l"(sdesc));
+}
+__device__ __forceinline__ void TmemAlloc2(uint32_t cols, uint32_t* dst_smem) {
+  asm volatile("tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0], %1;" ::"r"(
+                   SmemAddr(dst_smem)),
+               "r"(cols)
+               : "memory");
+}
+__device__ __forceinline__ void TmemRelinquish2() {
+  asm volatile("tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;" ::: "memory");
+}
+__device__ __forceinline__ void TmemDealloc2(uint32_t taddr, uint32_t cols) {
+  asm volatile("tcgen05.dealloc.cta_group::2.sync.aligned.b32 %0, %1;" ::"r"(taddr), "r"(cols)
+               : "memory");
+}
+
+// ---------------------------------------------------------------- plan
+struct Pair2Plan {
+  static constexpr int kSmWarps = 4;
+  static constexpr int kKS = 4;  // K half-stages (8 KB each)
+  static constexpr int kVS = 4;  // V half-stages (8 KB each); 4 x 8 KB also stage the O tile
+  static constexpr int kKeys = 64;
+  static constexpr int kSmThreads = 32 * kSmWarps;
+  static constexpr int kProducerWarp = kSmWarps;
+  static constexpr int kMmaWarp = kSmWarps + 1;
+  static constexpr int kThreads = 32 * (kSmWarps + 2);
+  static constexpr int kCtasPerSm = 2;
+  static constexpr int kAllocCols = 256;
+  static constexpr int kOCol = 0;
+  static constexpr int kSCol = 128;
+  static constexpr int kPCol = kSCol + kKeys;     // packed P(j), 32 columns
+  static constexpr int kQhCol = kPCol + kKeys / 2;  // Q dims 0..63, 32 columns
+  static constexpr int kQhSteps = 4;
+  static constexpr int kQSlabBytes = kPipeRows * 128;  // 16 KB
+  static constexpr int kQBytes = 2 * kQSlabBytes;
+  static constexpr int kKHalfRows = kKeys / 2;
+  static constexpr int kKSlabBytes = kKHalfRows * 128;  // 4 KB: 32 keys x 64 dims
+  static constexpr int kKStageBytes = 2 * kKSlabBytes;  // 8 KB
+  static constexpr int kVStageBytes = kKeys * 128;      // 8 KB: 64 keys x 64 dims
+  static constexpr int kQOff = 0;
+  static constexpr int kKOff = kQOff + kQBytes;
+  static constexpr int kVOff = kKOff + kKS * kKStageBytes;
+  static constexpr int kBarQ = 0;
+  static constexpr int kBarQEmpty = 1;
+  static constexpr int kBarOStoreDone = 2;
+  static constexpr int kBarTile = 3;  // 4 slots
+  static constexpr int kBarKFull = 7;
+  static constexpr int kBarKEmpty = kBarKFull + kKS;
+  static constexpr int kBarVFull = kBarKEmpty + kKS;
+  static constexpr int kBarVEmpty = kBarVFull + kVS;
+  static constexpr int kBarS = kBarVEmpty + kVS;
+  static constexpr int kBarP = kBarS + 1;
+  static constexpr int kBarPv = kBarP + 1;
+  static constexpr int kBarSC = kBarPv + 1;
+  static constexpr int kBarCount = kBarSC + 1;
+  static constexpr int kBarOff = kVOff + kVS * kVStageBytes;
+  static constexpr int kSlotOff = kBarOff + ((kBarCount * 8 + 15) / 16) * 16;
+  static constexpr int kTileRingOff = kSlotOff + 16;
+  static constexpr int kSmemBytes = kTileRingOff + 4 * static_cast<int>(sizeof(PersistTileInfo));
+  static_assert(kQhCol + 8 * kQhSteps <= kAllocCols, "TMEM budget");
+  static_assert(kCtasPerSm * (kSmemBytes + 1024) <= 233472, "2-CTA/SM SMEM budget");
+  static_assert(kPipeRows * 128 * 2 <= kVS * kVStageBytes, "O stage fits in sv");
+  static_assert(sizeof(PersistTileInfo) % 4 == 0, "tile info copied as words");
+};
+
+static __device__ unsigned int g_pair2_work_counter = 0u;
+static __device__ unsigned int g_pair2_done_ctas = 0u;
+
+// The work tile of id work_id over (b, qt, kvh, head pair): DecodePersistWork's order with the
+// group halved; .hq is the pair's first head (CTA r takes hq + r).
+__device__ __forceinline__ PersistTileInfo DecodePair2Work(const UmmaLaunchParams& lp,
+                                                           int work_id) {
+  UmmaLaunchParams half = lp;  // only params.query_heads / group differ
+  half.params.query_heads = lp.params.query_heads / 2;
+  half.params.group = lp.params.group / 2;
+  PersistTileInfo ti = DecodePersistWork(half, work_id);
+  const int gh = ti.hq - ti.kvh * static_cast<int>(half.params.group);
+  ti.hq = ti.kvh * static_cast<int>(lp.params.group) + 2 * gh;
+  return ti;
+}
+
+__device__ __forceinline__ const CUtensorMap* KHalfMap(const UmmaLaunchParams& lp, int64_t j0,
+                                                       int* row0) {
+  const Params& p = lp.params;
+  if (lp.maps.packed_kv || p.prev_length == 0 || j0 >= p.prev_length) {
+    *row0 = static_cast<int>((lp.maps.packed_kv || p.prev_length == 0) ? j0 : j0 - p.prev_length);
+    return &lp.maps.k_half;
+  }
+  *row0 = static_cast<int>(j0);
+  return &lp.maps.prev_k_half;
+}
+
+template <class E>
+__global__ void __launch_bounds__(32 * 6, 2)
+    PipeForwardPair2Kernel(const __grid_constant__ UmmaLaunchParams lp, const float rescale_thr,
+                           const int total_tiles) {
+  using Pl = Pair2Plan;
+  constexpr int kCols = 64;
+  constexpr int kOCols = 128;
+  const Params& p = lp.params;
+  extern __shared__ __align__(1024) unsigned char smem[];
+
+  unsigned char* const sq = smem + Pl::kQOff;
+  unsigned char* const sk = smem + Pl::kKOff;
+  unsigned char* const sv = smem + Pl::kVOff;
+  const uint32_t bar0 = SmemAddr(smem + Pl::kBarOff);
+  uint32_t* const tmem_slot = reinterpret_cast<uint32_t*>(smem + Pl::kSlotOff);
+  PersistTileInfo* const tile_ring = reinterpret_cast<PersistTileInfo*>(smem + Pl::kTileRingOff);
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const uint32_t rank = ClusterRank() & 1u;
+  auto bar = [&](int idx) -> uint32_t { return bar0 + 8u * static_cast<uint32_t>(idx); };
+  // The leader's copy of a barrier, as a shared::cluster address.
+  auto lbar = [&](int idx) -> uint32_t { return Mapa(bar(idx), 0u); };
+
+  if (warp == Pl::kMmaWarp) {
+    if (lane == 0) {
+      if ((SmemAddr(smem) & 1023u) != 0u) __trap();
+      for (int x = 0; x < Pl::kBarCount; ++x) {
+        const bool is_p = x == Pl::kBarP || x == Pl::kBarSC;
+        MbarInit(bar(x), is_p ? 2 * Pl::kSmWarps : 1);
+      }
+      MbarInitFence();
+    }
+    __syncwarp();
+    TmemAlloc2(Pl::kAllocCols, tmem_slot);
+    TmemRelinquish2();
+  }
+  TmemFenceBeforeSync();
+  ClusterSync();  // barriers of both CTAs initialised before any remote arrive / TMA / commit
+  TmemFenceAfterSync();
+  const uint32_t tbase = *tmem_slot & 0x1FFu;
+
+  if (warp == Pl::kProducerWarp) {
+    // ------------------------------------------------------------ TMA producer (both CTAs)
+    if (lane == 0) {
+      RingPos<Pl::kKS> k_pos;
+      RingPos<Pl::kVS> v_pos;
+      int k_step = 0;
+      int v_step = 0;
+      unsigned int* const cnt_ptr =
+          (lp.maps.fwd_counter != nullptr) ? lp.maps.fwd_counter : &g_pair2_work_counter;
+      for (int tile_t = 0;; ++tile_t) {
+        const int slot = tile_t & 3;
+        PersistTileInfo ti;
+        if (rank == 0) {
+          const int wid = static_cast<int>(atomicAdd(cnt_ptr, 1u));
+          if (wid >= total_tiles) {
+            ti = PersistTileInfo{};
+            ti.valid = 0;
+          } else {
+            ti = DecodePair2Work(lp, wid);
+          }
+          // The 4-slot ring has no empty barrier: slot t is rewritten for tile t + 4 only after
+          // this producer passed QEmpty(t + 3) (the last S of tile t + 3 issued, so both CTAs'
+          // softmax warps arrived P for tile t + 2 and had read slot t long before) and its own
+          // OStoreDone(t + 2). A deeper tile prefetch must add a ring-empty barrier.
+          tile_ring[slot] = ti;
+          const uint32_t* const w = reinterpret_cast<const uint32_t*>(&ti);
+          const uint32_t peer_ring = Mapa(SmemAddr(&tile_ring[slot]), 1u);
+#pragma unroll
+          for (int x = 0; x < static_cast<int>(sizeof(PersistTileInfo) / 4); ++x) {
+            StCluster(peer_ring + 4u * x, w[x]);
+          }
+          Arrive(bar(Pl::kBarTile + slot));
+          ArriveClusterRelease(Mapa(bar(Pl::kBarTile + slot), 1u));
+        } else {
+          WaitC(bar(Pl::kBarTile + slot), static_cast<uint32_t>((tile_t >> 2) & 1));
+          ti = tile_ring[slot];
+        }
+        if (ti.valid == 0) break;
+        const int hq = ti.hq + static_cast<int>(rank);
+
+        if (tile_t > 0) WaitC(bar(Pl::kBarQEmpty), static_cast<uint32_t>((tile_t - 1) & 1));
+        if (rank == 0) MbarArriveExpectTx(bar(Pl::kBarQ), 2 * Pl::kQBytes);
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+#pragma unroll
+          for (int r = 0; r < kPipeRows; r += kTmaRows) {
+            TmaLoad4D2(sq + s * Pl::kQSlabBytes + r * 128, &lp.maps.q, lbar(Pl::kBarQ), s * 64, hq,
+                       ti.qt * kPipeRows + r, ti.b);
+          }
+        }
+
+        auto load_k = [&](int j) {
+          if (k_step >= Pl::kKS) WaitC(bar(Pl::kBarKEmpty + k_pos.st), k_pos.ph ^ 1u);
+          int row0;
+          const CUtensorMap* const kmap =
+              KHalfMap(lp, static_cast<int64_t>(ti.t1 - j) * Pl::kKeys, &row0);
+          unsigned char* const dst = sk + k_pos.st * Pl::kKStageBytes;
+          if (rank == 0) {
+            MbarArriveExpectTx(bar(Pl::kBarKFull + k_pos.st), 2 * Pl::kKStageBytes);
+          }
+#pragma unroll
+          for (int s = 0; s < 2; ++s) {
+            TmaLoad4D2(dst + s * Pl::kKSlabBytes, kmap, lbar(Pl::kBarKFull + k_pos.st), s * 64,
+                       ti.kvh, row0 + Pl::kKHalfRows * static_cast<int>(rank), ti.b);
+          }
+          k_pos.Next();
+          ++k_step;
+        };
+        auto load_v = [&](int j) {
+          if (v_step >= Pl::kVS) WaitC(bar(Pl::kBarVEmpty + v_pos.st), v_pos.ph ^ 1u);
+          const CUtensorMap* kmap;
+          const CUtensorMap* vmap;
+          int row0;
+          ResolveKeyMap(lp, static_cast<int64_t>(ti.t1 - j) * Pl::kKeys, &kmap, &vmap, &row0);
+          unsigned char* const dst = sv + v_pos.st * Pl::kVStageBytes;
+          if (rank == 0) {
+            MbarArriveExpectTx(bar(Pl::kBarVFull + v_pos.st), 2 * Pl::kVStageBytes);
+          }
+          TmaLoad4D2(dst, vmap, lbar(Pl::kBarVFull + v_pos.st), 64 * static_cast<int>(rank), ti.kvh,
+                     row0, ti.b);
+          v_pos.Next();
+          ++v_step;
+        };
+
+        int jk = 0;
+        for (; jk < ti.n && jk < Pl::kKS - 1; ++jk) load_k(jk);
+        // sv stages this CTA's previous O tile: wait for its TMA store to have read it.
+        if (tile_t > 0) WaitC(bar(Pl::kBarOStoreDone), static_cast<uint32_t>((tile_t - 1) & 1));
+        for (int j = 0; j < ti.n; ++j) {
+          if (jk < ti.n) {
+            load_k(jk);
+            ++jk;
+          }
+          load_v(j);
+        }
+      }
+    }
+    __syncwarp();
+  } else if (warp == Pl::kMmaWarp) {
+    // ------------------------------------------------------------ MMA issuer (leader only)
+    if (rank == 0) {
+      const int fmt = ElemTraits<E>::kFormat;
+      const uint32_t s_idesc = MakeInstrDesc(fmt, 2 * kPipeRows, Pl::kKeys, 0, 0);
+      const uint32_t pv_idesc = MakeInstrDesc(fmt, 2 * kPipeRows, kOCols, 0, 1);
+      const uint64_t q_desc = MakeSmemDesc(SmemAddr(sq)).value;
+      const uint64_t k_desc0 = MakeSmemDesc(SmemAddr(sk)).value;
+      const uint64_t v_desc0 =
+          MakeSmemDesc(SmemAddr(sv), static_cast<uint32_t>(Pl::kKeys * 8), 64u).value;
+      RingPos<Pl::kKS> s_k;
+      RingPos<Pl::kVS> p_v;
+      uint32_t p_ph = 0;
+      int s_step = 0;
+
+      auto issue_s = [&](bool is_last_s) {
+        const int st = s_k.st;
+        WaitC(bar(Pl::kBarKFull + st), s_k.ph);
+        if (s_step >= 1) WaitC(bar(Pl::kBarSC), static_cast<uint32_t>((s_step - 1) & 1));
+        TmemFenceAfterSync();
+        __syncwarp();
+        const uint64_t kd = k_desc0 + static_cast<uint64_t>(st * (Pl::kKStageBytes >> 4));
+        if (ElectOne()) {
+#pragma unroll
+          for (int kk = 0; kk < 8; ++kk) {
+            const int slab = kk >> 2, within = kk & 3;
+            const uint64_t bd =
+                kd + static_cast<uint64_t>((slab * Pl::kKSlabBytes + within * 32) >> 4);
+            if (kk < Pl::kQhSteps) {
+              MmaTs2(tbase + Pl::kSCol, tbase + Pl::kQhCol + 8u * static_cast<uint32_t>(kk), bd,
+                     s_idesc, kk == 0 ? 0u : 1u);
+            } else {
+              const uint64_t ad =
+                  q_desc + static_cast<uint64_t>((slab * Pl::kQSlabBytes + within * 32) >> 4);
+              MmaSs2(tbase + Pl::kSCol, ad, bd, s_idesc, 1u);
+            }
+          }
+          Commit2(bar(Pl::kBarKEmpty + st));
+          Commit2(bar(Pl::kBarS));
+          if (is_last_s) Commit2(bar(Pl::kBarQEmpty));
+        }
+        __syncwarp();
+        s_k.Next();
+        ++s_step;
+      };
+      auto issue_pv = [&](int j_tile) {
+        const int st = p_v.st;
+        WaitC(bar(Pl::kBarP), p_ph);
+        WaitC(bar(Pl::kBarVFull + st), p_v.ph);
+        TmemFenceAfterSync();
+        __syncwarp();
+        const uint64_t vd = v_desc0 + static_cast<uint64_t>(st * (Pl::kVStageBytes >> 4));
+        if (ElectOne()) {
+#pragma unroll
+          for (int kk = 0; kk < Pl::kKeys / 16; ++kk) {
+            MmaTs2(tbase + Pl::kOCol, PCol<4, kCols>(tbase + Pl::kPCol, kk),
+                   vd + static_cast<uint64_t>((kk * 16 * 128) >> 4), pv_idesc,
+                   (j_tile == 0 && kk == 0) ? 0u : 1u);
+          }
+          Commit2(bar(Pl::kBarVEmpty + st));
+          Commit2(bar(Pl::kBarPv));
+        }
+        __syncwarp();
+        p_v.Next();
+        p_ph ^= 1u;
+      };
+
+      for (int tile_t = 0;; ++tile_t) {
+        const int slot = tile_t & 3;
+        WaitC(bar(Pl::kBarTile + slot), static_cast<uint32_t>((tile_t >> 2) & 1));
+        if (tile_ring[slot].valid == 0) break;
+        const int n = tile_ring[slot].n;
+        WaitC(bar(Pl::kBarQ), static_cast<uint32_t>(tile_t & 1));
+        // Q dims 0..63 into both CTAs' TMEM (the previous tile's last S has completed: its P
+        // arrived before this warp issued that tile's last PV).
+        TmemFenceAfterSync();
+        __syncwarp();
+        if (ElectOne()) {
+#pragma unroll
+          for (int i = 0; i < Pl::kQhSteps; ++i) {
+            CopyQ2(tbase + Pl::kQhCol + 8u * static_cast<uint32_t>(i),
+                   q_desc + static_cast<uint64_t>((i * 32) >> 4));
+          }
+        }
+        __syncwarp();
+        issue_s(n == 1);
+        for (int j = 0; j < n; ++j) {
+          if (j + 1 < n) issue_s(j + 1 == n - 1);
+          issue_pv(j);
+        }
+      }
+    }
+  } else {
+    // ------------------------------------------------------------ softmax warps (0..3)
+    const int g = warp;
+    const int row = 32 * g + lane;
+    const uint32_t lane_base = static_cast<uint32_t>(32 * g) << 16;
+    const float sl2 = p.scale_log2;
+    const float2 sl2x2 = make_float2(sl2, sl2);
+    const bool vec_v = (p.value_dim == kOCols);
+    const uint32_t scol = tbase + Pl::kSCol;
+    const uint32_t lead_sc = lbar(Pl::kBarSC);
+    const uint32_t lead_p = lbar(Pl::kBarP);
+    // One arrive per warp on the leader's barrier, after every lane's TMEM accesses.
+    auto warp_arrive = [&](uint32_t cluster_bar) {
+      TmemFenceBeforeSync();
+      __syncwarp();
+      if (lane == 0) ArriveCluster(cluster_bar);
+    };
+
+    uint32_t s_ph = 0;
+    uint32_t pv_ph = 0;
+    bool have_prev = false;
+
+    for (int tile_t = 0;; ++tile_t) {
+      const int slot = tile_t & 3;
+      WaitC(bar(Pl::kBarTile + slot), static_cast<uint32_t>((tile_t >> 2) & 1));
+      const PersistTileInfo ti = tile_ring[slot];
+      if (ti.valid == 0) break;
+      const int hq = ti.hq + static_cast<int>(rank);
+
+      const int64_t i = static_cast<int64_t>(ti.qt) * kPipeRows + row;
+      const bool row_in_range = i < p.q_length;
+      const detail::Bounds bd = detail::RowBounds(p, ti.b, i);
+      const bool live = row_in_range && bd.lo <= bd.hi;
+
+      float m_used = -INFINITY;
+      float lsum = 0.f;
+      // PV(j - 1) complete (P may be overwritten; O may be rescaled).
+      auto wait_prev_pv = [&]() {
+        if (have_prev) {
+          WaitC(bar(Pl::kBarPv), pv_ph);
+          pv_ph ^= 1u;
+          have_prev = false;
+          TmemFenceAfterSync();
+        }
+      };
+
+      for (int j = 0; j < ti.n; ++j) {
+        const int kb = (ti.t1 - j) * Pl::kKeys;
+        WaitC(bar(Pl::kBarS), s_ph);
+        s_ph ^= 1u;
+        TmemFenceAfterSync();
+
+        bool use_full = (kb >= ti.max_lo && kb + Pl::kKeys - 1 <= ti.min_hi);
+        int lo_c = 0, hi_c = 63;
+        if (!use_full) {
+          lo_c = live ? bd.lo - kb : 1;
+          hi_c = live ? bd.hi - kb : 0;
+          if (__all_sync(0xffffffffu, !live || lo_c > 63 || hi_c < 0)) {
+            uint32_t pk[32];
+#pragma unroll
+            for (int k = 0; k < 32; ++k) pk[k] = 0u;
+            warp_arrive(lead_sc);
+            wait_prev_pv();
+            TmemStore32(lane_base | (tbase + Pl::kPCol), pk);
+            TmemWaitSt();
+            warp_arrive(lead_p);
+            have_prev = true;
+            continue;
+          }
+          use_full = __all_sync(0xffffffffu, live && lo_c <= 0 && hi_c >= 63);
+        }
+
+        float s[kCols];
+        Ld64(lane_base | scol, s);
+        warp_arrive(lead_sc);
+
+        float tmax = -INFINITY;
+        if (use_full) {
+          float e0 = fmaxf(fmaxf(s[0], s[1]), s[2]);
+          float e1 = fmaxf(fmaxf(s[3], s[4]), s[5]);
+          float e2 = fmaxf(fmaxf(s[6], s[7]), s[8]);
+          float e3 = fmaxf(fmaxf(s[9], s[10]), s[11]);
+#pragma unroll
+          for (int c = 12; c < 60; c += 12) {
+            e0 = fmaxf(e0, fmaxf(fmaxf(s[c + 0], s[c + 1]), s[c + 2]));
+            e1 = fmaxf(e1, fmaxf(fmaxf(s[c + 3], s[c + 4]), s[c + 5]));
+            e2 = fmaxf(e2, fmaxf(fmaxf(s[c + 6], s[c + 7]), s[c + 8]));
+            e3 = fmaxf(e3, fmaxf(fmaxf(s[c + 9], s[c + 10]), s[c + 11]));
+          }
+          e0 = fmaxf(e0, fmaxf(s[60], s[61]));
+          e1 = fmaxf(e1, fmaxf(s[62], s[63]));
+          tmax = fmaxf(fmaxf(e0, e1), fmaxf(e2, e3)) * sl2;
+        } else {
+          uint32_t vis[2];
+#pragma unroll
+          for (int w = 0; w < 2; ++w) {
+            const int lo = min(max(lo_c - 32 * w, 0), 32);
+            const int hi = min(max(hi_c - 32 * w, -1), 31);
+            vis[w] = lo > hi ? 0u : ((0xffffffffu >> (31 - hi)) & (0xffffffffu << lo));
+          }
+#pragma unroll
+          for (int c = 0; c < kCols; c += 2) {
+            const float2 x = Fmul2(make_float2(s[c], s[c + 1]), sl2x2);
+            s[c] = (vis[c / 32] & (1u << (c % 32))) ? x.x : -INFINITY;
+            s[c + 1] = (vis[c / 32] & (1u << ((c + 1) % 32))) ? x.y : -INFINITY;
+            tmax = fmaxf(tmax, fmaxf(s[c], s[c + 1]));
+          }
+        }
+
+        const bool vis_tile = tmax > -INFINITY;
+        const bool first = vis_tile && m_used == -INFINITY;
+        const bool need = vis_tile && !first && tmax > m_used + rescale_thr;
+        const bool any_need = __any_sync(0xffffffffu, need);
+        float alpha = 1.f;
+        if (any_need) {
+          const float a = Ex2(m_used - tmax);
+          alpha = need ? a : 1.f;
+        }
+        m_used = (first || need) ? tmax : m_used;
+        const float mneg = vis_tile ? -m_used : 0.f;
+        const float2 mx2 = make_float2(mneg, mneg);
+
+        uint32_t pk[32];
+        float2 acc0 = make_float2(0.f, 0.f), acc1 = make_float2(0.f, 0.f);
+        if (use_full) {
+#pragma unroll
+          for (int c = 0; c < kCols; c += 4) {
+            const float2 y01 = Ffma2(make_float2(s[c + 0], s[c + 1]), sl2x2, mx2);
+            const float2 y23 = Ffma2(make_float2(s[c + 2], s[c + 3]), sl2x2, mx2);
+            const float2 e01 = make_float2(Ex2(y01.x), Ex2(y01.y));
+            const float2 e23 = make_float2(Ex2(y23.x), Ex2(y23.y));
+            acc0 = Fadd2(acc0, e01);
+            acc1 = Fadd2(acc1, e23);
+            pk[c / 2] = PackOf<E>::Pack2(e01.x, e01.y);
+            pk[c / 2 + 1] = PackOf<E>::Pack2(e23.x, e23.y);
+          }
+        } else {
+#pragma unroll
+          for (int c = 0; c < kCols; c += 4) {
+            const float2 y01 = Fadd2(make_float2(s[c + 0], s[c + 1]), mx2);
+            const float2 y23 = Fadd2(make_float2(s[c + 2], s[c + 3]), mx2);
+            const float2 e01 = make_float2(Ex2(y01.x), Ex2(y01.y));
+            const float2 e23 = make_float2(Ex2(y23.x), Ex2(y23.y));
+            acc0 = Fadd2(acc0, e01);
+            acc1 = Fadd2(acc1, e23);
+            pk[c / 2] = PackOf<E>::Pack2(e01.x, e01.y);
+            pk[c / 2 + 1] = PackOf<E>::Pack2(e23.x, e23.y);
+          }
+        }
+        lsum = lsum * alpha + ((acc0.x + acc0.y) + (acc1.x + acc1.y));
+        wait_prev_pv();
+        TmemStore32(lane_base | (tbase + Pl::kPCol), pk);
+
+        if (any_need) {
+          const float a = need ? alpha : 1.f;
+          const bool clear = need && alpha == 0.f;
+#pragma unroll 1
+          for (int c = 0; c < kOCols; c += 64) {
+            float o[64];
+            Ld64(lane_base | (tbase + Pl::kOCol + c), o);
+            uint32_t w0[32], w1[32];
+            const float2 a2 = make_float2(a, a);
+#pragma unroll
+            for (int x = 0; x < 16; ++x) {
+              const float2 p0 = Fmul2(make_float2(o[2 * x], o[2 * x + 1]), a2);
+              const float2 p1 = Fmul2(make_float2(o[32 + 2 * x], o[32 + 2 * x + 1]), a2);
+              w0[2 * x] = __float_as_uint(clear ? 0.f : p0.x);
+              w0[2 * x + 1] = __float_as_uint(clear ? 0.f : p0.y);
+              w1[2 * x] = __float_as_uint(clear ? 0.f : p1.x);
+              w1[2 * x + 1] = __float_as_uint(clear ? 0.f : p1.y);
+            }
+            TmemStore32(lane_base | (tbase + Pl::kOCol + c), w0);
+            TmemStore32(lane_base | (tbase + Pl::kOCol + c + 32), w1);
+          }
+        }
+        TmemWaitSt();
+        warp_arrive(lead_p);
+        have_prev = true;
+      }
+
+      // ------------------------------------------------------------ epilogue (stages into sv)
+      const float inv = lsum > 0.f ? 1.f / lsum : 0.f;
+      wait_prev_pv();
+      E* const stage = reinterpret_cast<E*>(sv);
+      constexpr int kSlabElems = kPipeRows * 64;
+#pragma unroll 1
+      for (int s = 0; s < 2; ++s) {
+        float o[64];
+        Ld64(lane_base | (tbase + Pl::kOCol + s * 64), o);
+        if (row_in_range) {
+          E* const slabrow = stage + s * kSlabElems + row * 64;
+          uint4* const chunks = reinterpret_cast<uint4*>(slabrow);
+          const int swz = row & 7;
+          if (!live) {
+            const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) chunks[k ^ swz] = z;
+          } else if (vec_v) {
+            const float2 inv2 = make_float2(inv, inv);
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+              union {
+                uint4 u4[4];
+                uint32_t w[16];
+              } pkk;
+              const int base_x = half * 32;
+#pragma unroll
+              for (int x = 0; x < 16; ++x) {
+                const float2 m2 =
+                    Fmul2(make_float2(o[base_x + 2 * x], o[base_x + 2 * x + 1]), inv2);
+                pkk.w[x] = PackOf<E>::Pack2(m2.x, m2.y);
+              }
+#pragma unroll
+              for (int k = 0; k < 4; ++k) chunks[(half * 4 + k) ^ swz] = pkk.u4[k];
+            }
+          } else {
+#pragma unroll
+            for (int x = 0; x < 64; ++x) {
+              const int ccx = s * 64 + x;
+              if (ccx >= p.value_dim) break;
+              slabrow[(((x >> 3) ^ swz) << 3) | (x & 7)] = PackOf<E>::From(o[x] * inv);
+            }
+          }
+        }
+        FenceProxyAsyncShared();
+        NamedSync(kSmBarrierId, Pl::kSmThreads);
+        if (row == 0) {
+          const uint32_t sbase = SmemAddr(stage);
+#pragma unroll
+          for (int r = 0; r < kPipeRows; r += kTmaRows) {
+            TmaStoreAtom(&lp.maps.y, sbase + static_cast<uint32_t>((s * kPipeRows + r) * 128),
+                         s * 64, hq, ti.qt * kPipeRows + r, ti.b);
+          }
+          TmaStoreCommit();
+        }
+      }
+      if (row_in_range && p.lse != nullptr) {
+        p.lse[(int64_t(ti.b) * p.query_heads + hq) * p.q_length + i] =
+            (live && lsum > 0.f) ? (0.6931471805599453f * m_used + __logf(lsum)) : -INFINITY;
+      }
+      if (row == 0) {
+        TmaStoreWaitRead();
+        Arrive(bar(Pl::kBarOStoreDone));
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ exit
+  TmemFenceBeforeSync();
+  // Every CTA waited for the last Pv commit; the leader issued the last KEmpty / VEmpty /
+  // QEmpty multicast commits before it. This relies on a thread's tcgen05.commit arrivals
+  // landing in issue order (CUTLASS covers the same with producer_tail); after this cluster
+  // barrier no MMA, commit or remote arrive of the pair targets either CTA.
+  ClusterSync();
+  TmemFenceAfterSync();
+  if (warp == Pl::kMmaWarp) TmemDealloc2(tbase, Pl::kAllocCols);
+  ClusterSync();
+  if (lp.maps.fwd_counter == nullptr && tid == 0) {
+    __threadfence();
+    if (atomicAdd(&g_pair2_done_ctas, 1u) == gridDim.x - 1u) {
+      atomicExch(&g_pair2_work_counter, 0u);
+      atomicExch(&g_pair2_done_ctas, 0u);
+    }
+  }
+}
+
+}  // namespace pair2
+
+// 0: not this body (odd group, or not compiled in), 1: launched, 2: refused.
+template <class E>
+int LaunchPair2Persistent(const UmmaLaunchParams& lp, cudaStream_t stream) {
+  using Pl = pair2::Pair2Plan;
+  const Params& hp = lp.params;
+  if (hp.group < 2 || hp.group % 2 != 0 || hp.query_heads % 2 != 0) return 0;
+  const auto kernel = &pair2::PipeForwardPair2Kernel<E>;
+  const int smem_bytes = Pl::kSmemBytes;
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return 2;
+  }
+  static std::atomic<uint64_t> ready{0};
+  static int cached_clusters[64] = {0};
+  const uint64_t bit = device >= 0 && device < 64 ? (uint64_t(1) << device) : 0;
+  int max_clusters = 0;
+  if (bit == 0 || (ready.load(std::memory_order_acquire) & bit) == 0) {
+    if (cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return 2;
+    }
+    int num_sms = 0;
+    if (cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return 2;
+    }
+    cudaLaunchConfig_t cfg{};
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeClusterDimension;
+    attr[0].val.clusterDim.x = 2;
+    attr[0].val.clusterDim.y = 1;
+    attr[0].val.clusterDim.z = 1;
+    cfg.gridDim = dim3(static_cast<unsigned>(2 * num_sms), 1, 1);
+    cfg.blockDim = dim3(Pl::kThreads, 1, 1);
+    cfg.dynamicSmemBytes = static_cast<size_t>(smem_bytes);
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    if (cudaOccupancyMaxActiveClusters(&max_clusters, reinterpret_cast<const void*>(kernel), &cfg) !=
+            cudaSuccess ||
+        max_clusters <= 0) {
+      (void)cudaGetLastError();
+      return 2;
+    }
+    // cudaOccupancyMaxActiveClusters reports one cluster per SM pair (74 on B300) although two
+    // fit (2 CTAs/SM by SMEM, registers and TMEM). Same-job A/B (J258, two reps): 148 clusters
+    // bbq_mean_fwd 1.307/1.288 ms, full_32k_fwd 4.220/4.249; 74 clusters 2.031/2.032 and
+    // 5.848/5.852. The query only gates that a cluster launch is possible at all; the persistent
+    // grid has no inter-cluster waits, so if fewer clusters co-reside the rest wait, not hang.
+    max_clusters = num_sms;
+    if (bit != 0) {
+      cached_clusters[device] = max_clusters;
+      ready.fetch_or(bit, std::memory_order_release);
+    }
+  } else {
+    max_clusters = cached_clusters[device];
+  }
+  const int64_t nqt = (hp.q_length + kPipeRows - 1) / kPipeRows;
+  const int64_t total64 = hp.batch * nqt * (hp.query_heads / 2);
+  if (total64 <= 0 || total64 > INT_MAX) return 2;
+  const int total_tiles = static_cast<int>(total64);
+  const int clusters = total_tiles < max_clusters ? total_tiles : max_clusters;
+  cudaLaunchConfig_t cfg{};
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeClusterDimension;
+  attr[0].val.clusterDim.x = 2;
+  attr[0].val.clusterDim.y = 1;
+  attr[0].val.clusterDim.z = 1;
+  cfg.gridDim = dim3(static_cast<unsigned>(2 * clusters), 1, 1);
+  cfg.blockDim = dim3(Pl::kThreads, 1, 1);
+  cfg.dynamicSmemBytes = static_cast<size_t>(smem_bytes);
+  cfg.stream = stream;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  (void)cudaGetLastError();
+  const cudaError_t err = cudaLaunchKernelEx(&cfg, kernel, lp, kRescaleThreshold, total_tiles);
+  if (err != cudaSuccess) {
+    PostAttemptErrorSlot() = err;
+    ThrowPostAttemptError("the pair (128,128) body (PipeForwardPair2Kernel)");
+  }
+  PipeLaunchCount().fetch_add(1, std::memory_order_relaxed);
+  return 1;
+}
+
+}  // namespace fwdpipe
+}  // namespace umma
+}  // namespace xattn::ops::flash_sca_native
+
+#define XATTN_FWD_PAIR2_INSTANTIATE(E)                                                        \
+  template int xattn::ops::flash_sca_native::umma::fwdpipe::LaunchPair2Persistent<E>(        \
+      const xattn::ops::flash_sca_native::umma::UmmaLaunchParams&, cudaStream_t);

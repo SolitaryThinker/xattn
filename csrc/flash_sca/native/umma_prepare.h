@@ -612,7 +612,15 @@ inline PreparedUmmaCall PrepareUmmaCall(
                             p.total_length, p.kv_heads, p.qk_dim, dev);
     maps.v = CachedInputMap(bwd_host::MakeOperand(result.packed_v), p.element, p.batch,
                             p.total_length, p.kv_heads, p.value_dim, dev);
+    maps.k_half = CachedInputMap(bwd_host::MakeOperand(result.packed_k), p.element, p.batch,
+                                 p.total_length, p.kv_heads, p.qk_dim, dev, kTmaRows / 2);
   } else {
+    maps.k_half = CachedInputMap(p.k, p.element, p.batch, p.k_length, p.kv_heads, p.qk_dim, dev,
+                                 kTmaRows / 2);
+    if (p.prev_length != 0) {
+      maps.prev_k_half = CachedInputMap(p.prev_k, p.element, p.batch, p.prev_length, p.kv_heads,
+                                        p.qk_dim, dev, kTmaRows / 2);
+    }
     maps.k = CachedInputMap(p.k, p.element, p.batch, p.k_length, p.kv_heads, p.qk_dim, dev);
     maps.v = CachedInputMap(p.v, p.element, p.batch, p.k_length, p.kv_heads, p.value_dim, dev);
     if (p.prev_length != 0) {

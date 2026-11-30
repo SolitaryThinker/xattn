@@ -41,7 +41,7 @@ inline PFN_cuTensorMapEncodeTiled_v12000 TensorMapEncoder() {
 // The map axes are [column, head, row, batch]; a tile starts at [d,h,r,b].
 inline CUtensorMap EncodeInputMap(const Operand& source, Element element,
                                   int64_t batch, int64_t rows,
-                                  int64_t heads, int64_t columns) {
+                                  int64_t heads, int64_t columns, int box_rows = kTmaRows) {
   CUtensorMap map{};
   if (batch == 0 || rows == 0) return map;  // an absent map is never consumed
   TORCH_CHECK(source.ptr != nullptr && batch > 0 && rows > 0 && heads > 0 &&
@@ -67,7 +67,7 @@ inline CUtensorMap EncodeInputMap(const Operand& source, Element element,
                 "UMMA FlashSCA requires positive TMA strides aligned to 16 bytes");
     byte_stride[i] = static_cast<cuuint64_t>(element_stride[i]) * 2;
   }
-  const std::array<cuuint32_t, 4> box{kTmaColumns, 1, kTmaRows, 1};
+  const std::array<cuuint32_t, 4> box{kTmaColumns, 1, static_cast<cuuint32_t>(box_rows), 1};
   const std::array<cuuint32_t, 4> step{1, 1, 1, 1};
   const auto type = element == Element::kHalf ? CU_TENSOR_MAP_DATA_TYPE_FLOAT16
                                              : CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
@@ -99,15 +99,18 @@ struct InputMapKey {
   int64_t batch_stride = 0, row_stride = 0, head_stride = 0;
   int element = 0;
   int64_t batch = 0, rows = 0, heads = 0, columns = 0;
+  int box_rows = kTmaRows;
   bool operator==(const InputMapKey& o) const {
-    return device == o.device && ptr == o.ptr && batch_stride == o.batch_stride &&
+    return device == o.device && ptr == o.ptr && box_rows == o.box_rows &&
+           batch_stride == o.batch_stride &&
            row_stride == o.row_stride && head_stride == o.head_stride && element == o.element &&
            batch == o.batch && rows == o.rows && heads == o.heads && columns == o.columns;
   }
 };
 
 inline CUtensorMap CachedInputMap(const Operand& source, Element element, int64_t batch,
-                                  int64_t rows, int64_t heads, int64_t columns, int device) {
+                                  int64_t rows, int64_t heads, int64_t columns, int device,
+                                  int box_rows = kTmaRows) {
   constexpr int kEntries = 32;
   struct Entry {
     InputMapKey key;
@@ -127,10 +130,11 @@ inline CUtensorMap CachedInputMap(const Operand& source, Element element, int64_
   key.rows = rows;
   key.heads = heads;
   key.columns = columns;
+  key.box_rows = box_rows;
   for (const Entry& e : entries) {
     if (e.valid && e.key == key) return e.map;
   }
-  const CUtensorMap map = EncodeInputMap(source, element, batch, rows, heads, columns);
+  const CUtensorMap map = EncodeInputMap(source, element, batch, rows, heads, columns, box_rows);
   Entry& slot = entries[next];
   next = (next + 1) & (kEntries - 1);
   slot.key = key;

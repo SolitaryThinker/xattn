@@ -1504,7 +1504,8 @@ __global__ void __launch_bounds__(
 }
 
 // ---------------------------------------------------------------- persistent 2-CTA/SM kernel
-// Persistent 2-CTA/SM forward kernel for D=128, Dv=128 (kSmWarps=4, kSB=2, kKeys=64):
+// Persistent 2-CTA/SM forward kernel for D=128, Dv=128 (kSmWarps=4, kKeys=64, split-P TMEM layout:
+// one S buffer, P(j) in its own columns, Q dims 0..63 resident in TMEM; see PersistPlan::kSplitP):
 //   - TmemAlloc/TmemDealloc and MbarInit executed ONCE per persistent CTA (~296 CTAs on B300)
 //   - LJF + KV-head-tiled scheduling with dynamic work-stealing (zero SM tail imbalance, 100%
 //     bitwise deterministic since each (b, qt, hq) tile is an independent single-writer output)
@@ -1533,7 +1534,23 @@ struct PersistPlan {
   static constexpr int kSmWarps = 4;
   static constexpr int kKS = kKS_;
   static constexpr int kVS = 2;
-  static constexpr int kSB = 2;
+  // Split P: TMEM = O [0,128) | S [128,192) | P [192,224) | Q dims 0..63 [224,256). The softmax
+  // packs P(j) into its own 32 columns instead of over S(j), so the one S buffer is free as soon
+  // as the softmax has LOADED S(j) (kBarSC) and S(j+1) is issued while softmax(j) still computes
+  // (the two-buffer ring waited for PV(j-1) instead); half of Q is resident in TMEM, so S's first
+  // four k-steps take A from TMEM (TS form) and only the last four read Q from SMEM. Same MMAs,
+  // operands and order as the two-buffer ring, so y and LSE are bit-equal to it.
+  // Measured (dev B300, one job): bbq_mean_fwd kernel 1339 -> 1279 us, bbq_tail_b1_fwd 1299 ->
+  // 1241 us, full_32k_fwd 4164 -> 4033 us. Timing-only probes behind it: S with A from TMEM for
+  // all 8 k-steps cut cycles 13-23%, for 4 k-steps 11-12%; an N = 128 SS S per two tiles (half the
+  // Q reads, A still from SMEM) only 1-5%; Q fully in TMEM with ONE in-place S/P buffer was 27%
+  // slower (the single buffer serialises softmax(j) -> PV(j) -> S(j + 1)).
+#if defined(XATTN_FWD_PERSIST_PINPLACE)  // measurement build only: P over S(j), two S buffers
+  static constexpr bool kSplitP = false;
+#else
+  static constexpr bool kSplitP = true;
+#endif
+  static constexpr int kSB = kSplitP ? 1 : 2;
   static constexpr int kKeys = 64;
   static constexpr int kPipeWidth = kW_;
   static constexpr int kPipeWidthO = kWv_;
@@ -1567,12 +1584,18 @@ struct PersistPlan {
   static constexpr int kBarS = kBarVEmpty + kVS;
   static constexpr int kBarP = kBarS + kSB;
   static constexpr int kBarPv = kBarP + kSB;
-  static constexpr int kBarCount = kBarPv + kSB;
+  static constexpr int kBarSC = kBarPv + kSB;  // split P: S(j) loaded by the softmax
+  static constexpr int kBarCount = kBarSC + 1;
   static constexpr int kBarOff = kVOff + kVS * kVTileBytes;
   static constexpr int kSlotOff = kBarOff + ((kBarCount * 8 + 15) / 16) * 16;
   static constexpr int kTileRingOff = kSlotOff + 16;
   static constexpr int kSmemBytes = kTileRingOff + 4 * static_cast<int>(sizeof(PersistTileInfo));
+  static constexpr int kPCol = kSCol + kSB * kBufCols;     // split P: packed P(j), 32 columns
+  static constexpr int kQhCol = kPCol + kKeys / 2;         // split P: Q dims 0..63, 32 columns
+  static constexpr int kQhSteps = kSplitP ? 4 : 0;         // S k-steps whose A is in TMEM
   static_assert(kOCol + kPipeWidthO + kSB * kBufCols <= kAllocCols, "TMEM budget");
+  static_assert(!kSplitP || (kQhCol + 8 * kQhSteps <= kAllocCols && kW_ == 128 && kWv_ == 128),
+                "split-P TMEM budget");
   static_assert(kCtasPerSm * (kSmemBytes + 1024) <= 233472, "2-CTA SMEM budget");
   static_assert(kPipeRows * kPipeWidthO * 2 <= kVS * kVTileBytes, "O stage fits in sv");
 };
@@ -1697,7 +1720,7 @@ __global__ void __launch_bounds__(32 * 6, 2)
     if (lane == 0) {
       if ((SmemAddr(smem) & 1023u) != 0u) __trap();
       for (int x = 0; x < Pl::kBarCount; ++x) {
-        const bool is_p = x >= Pl::kBarP && x < Pl::kBarP + Pl::kSB;
+        const bool is_p = (x >= Pl::kBarP && x < Pl::kBarP + Pl::kSB) || x == Pl::kBarSC;
         MbarInit(bar(x), is_p ? Pl::kSmThreads : 1);
       }
       MbarInitFence();
@@ -1720,6 +1743,9 @@ __global__ void __launch_bounds__(32 * 6, 2)
       int v_step = 0;
       unsigned int* const cnt_ptr =
           (lp.maps.fwd_counter != nullptr) ? lp.maps.fwd_counter : &g_fwd_work_counter;
+      // Measured and not kept (bbq_mean_fwd kernel, one job): taking the LJF list from both ends
+      // (half the grid from the back, so an SM pairs a long tile with a short one) +1.5%; claiming
+      // the next tile one tile early and prefetching its Q and first K/V tiles into L2 +2%.
       for (int tile_t = 0;; ++tile_t) {
         const int wid = static_cast<int>(atomicAdd(cnt_ptr, 1u));
         const int slot = tile_t & 3;
@@ -1813,7 +1839,14 @@ __global__ void __launch_bounds__(32 * 6, 2)
       const int st = s_k.st;
       const int buf = s_b.st;
       MbarWait(bar(Pl::kBarKFull + st), s_k.ph);
-      if (s_step >= Pl::kSB) MbarWait(bar(Pl::kBarPv + buf), s_b.ph ^ 1u);
+      if constexpr (Pl::kSplitP) {
+        // The one S buffer is free once the softmax has loaded the previous S (P lives apart).
+        // kBarSC completes once per S, and S(u + 1) cannot be loaded before this wait for use u
+        // has passed, so the barrier is never two phases ahead of this parity.
+        if (s_step >= 1) MbarWait(bar(Pl::kBarSC), static_cast<uint32_t>((s_step - 1) & 1));
+      } else {
+        if (s_step >= Pl::kSB) MbarWait(bar(Pl::kBarPv + buf), s_b.ph ^ 1u);
+      }
       TmemFenceAfterSync();
       __syncwarp();
       const uint64_t kd = k_desc0 + static_cast<uint64_t>(st * (Pl::kKTileBytes >> 4));
@@ -1827,7 +1860,13 @@ __global__ void __launch_bounds__(32 * 6, 2)
               q_desc + static_cast<uint64_t>((slab * Pl::kQSlabBytes + within * 32) >> 4);
           const uint64_t bd =
               kd + static_cast<uint64_t>((slab * Pl::kKvSlabBytes + within * 32) >> 4);
-          FwdMmaSsRaw(dst, ad, bd, s_idesc, kk == 0 ? 0u : 1u);
+          if (Pl::kSplitP && kk < Pl::kQhSteps) {
+            // A = Q dims 16 kk .. 16 kk + 15 from TMEM (the TS form, 8 columns per k-step).
+            FwdMmaTsRaw(dst, tbase + Pl::kQhCol + 8u * static_cast<uint32_t>(kk), bd, s_idesc,
+                        kk == 0 ? 0u : 1u);
+          } else {
+            FwdMmaSsRaw(dst, ad, bd, s_idesc, kk == 0 ? 0u : 1u);
+          }
         }
         FwdMmaCommitRaw(bar(Pl::kBarKEmpty + st));
         FwdMmaCommitRaw(bar(Pl::kBarS + buf));
@@ -1845,7 +1884,8 @@ __global__ void __launch_bounds__(32 * 6, 2)
       TmemFenceAfterSync();
       __syncwarp();
       const uint64_t vd = v_desc0 + static_cast<uint64_t>(st * (Pl::kVTileBytes >> 4));
-      const uint32_t scol = tbase + Pl::kSCol + buf * Pl::kBufCols;
+      const uint32_t scol =
+          Pl::kSplitP ? tbase + Pl::kPCol : tbase + Pl::kSCol + buf * Pl::kBufCols;
       if (ElectOne()) {
 #pragma unroll
         for (int kk = 0; kk < Pl::kKeys / 16; ++kk) {
@@ -1866,6 +1906,25 @@ __global__ void __launch_bounds__(32 * 6, 2)
       if (tile_ring[slot].valid == 0) break;
       const int n = tile_ring[slot].n;
       MbarWait(bar(Pl::kBarQ), static_cast<uint32_t>(tile_t & 1));
+      if constexpr (Pl::kSplitP) {
+        // Q dims 0..63 into TMEM: kQhSteps copies of one 16-deep k-step of every row
+        // (tcgen05.cp 128x256b, 8 columns each) at the K-major SW128 descriptor offsets the SS
+        // form reads. The previous tile's last S has completed (its P arrived before this warp
+        // issued that tile's last PV), so the copy races no reader of these columns; cp -> mma
+        // from this thread is a pipelined pair (PTX 9.7.16.6.2). sq stays live for the SS
+        // k-steps 4..7 and is released by the last S's kBarQEmpty commit, which also covers
+        // these copies.
+        TmemFenceAfterSync();
+        __syncwarp();
+        if (ElectOne()) {
+#pragma unroll
+          for (int i = 0; i < Pl::kQhSteps; ++i) {
+            FwdCopyQToTmemRaw(tbase + Pl::kQhCol + 8u * static_cast<uint32_t>(i),
+                              q_desc + static_cast<uint64_t>((i * 32) >> 4));
+          }
+        }
+        __syncwarp();
+      }
       issue_s(/*is_last_s=*/(n == 1));
       for (int j = 0; j < n; ++j) {
         if (j + 1 < n) issue_s(/*is_last_s=*/(j + 1 == n - 1));
@@ -1883,6 +1942,9 @@ __global__ void __launch_bounds__(32 * 6, 2)
 
     RingPos<Pl::kSB> sm_cur;
     RingPos<Pl::kSB> sm_prev;
+    // Split P: whether a PV has been issued before (P(j) may overwrite P(j - 1) only once PV(j - 1)
+    // has completed; the first P of this CTA has no predecessor).
+    bool have_prev = false;
 
     for (int tile_t = 0;; ++tile_t) {
       const int slot = tile_t & 3;
@@ -1914,12 +1976,24 @@ __global__ void __launch_bounds__(32 * 6, 2)
             uint32_t pk[32];
 #pragma unroll
             for (int k = 0; k < 32; ++k) pk[k] = 0u;
-            TmemStore32(lane_base | scol, pk);
+            if constexpr (Pl::kSplitP) {
+              // S(j) is not read: its buffer is free now. P(j - 1) must have been consumed.
+              TmemFenceBeforeSync();
+              Arrive(bar(Pl::kBarSC));
+              if (have_prev) {
+                MbarWait(bar(Pl::kBarPv + sm_prev.st), sm_prev.ph);
+                TmemFenceAfterSync();
+              }
+              TmemStore32(lane_base | (tbase + Pl::kPCol), pk);
+            } else {
+              TmemStore32(lane_base | scol, pk);
+            }
             TmemWaitSt();
             TmemFenceBeforeSync();
             Arrive(bar(Pl::kBarP + buf));
             sm_prev = sm_cur;
             sm_cur.Next();
+            have_prev = true;
             continue;
           }
           use_full = __all_sync(0xffffffffu, live && lo_c <= 0 && hi_c >= 63);
@@ -1927,6 +2001,11 @@ __global__ void __launch_bounds__(32 * 6, 2)
 
         float s[kCols];
         Ld64(lane_base | scol, s);
+        if constexpr (Pl::kSplitP) {
+          // S(j) is in registers (Ld64 waited for it): the MMA warp may issue S(j + 1).
+          TmemFenceBeforeSync();
+          Arrive(bar(Pl::kBarSC));
+        }
 
         float tmax = -INFINITY;
         if (use_full) {
@@ -2004,10 +2083,22 @@ __global__ void __launch_bounds__(32 * 6, 2)
           }
         }
         lsum = lsum * alpha + ((acc0.x + acc0.y) + (acc1.x + acc1.y));
-        TmemStore32(lane_base | scol, pk);
+        if constexpr (Pl::kSplitP) {
+          // P(j) overwrites P(j - 1): PV(j - 1) must have completed (the rescale below needs the
+          // same wait, so it is taken once, here).
+          // (A probe without this wait, i.e. racy, measured only 1-1.6% faster; a second P
+          // buffer would remove it but there is no TMEM column left.)
+          if (have_prev) {
+            MbarWait(bar(Pl::kBarPv + sm_prev.st), sm_prev.ph);
+            TmemFenceAfterSync();
+          }
+          TmemStore32(lane_base | (tbase + Pl::kPCol), pk);
+        } else {
+          TmemStore32(lane_base | scol, pk);
+        }
 
         if (any_need) {
-          MbarWait(bar(Pl::kBarPv + sm_prev.st), sm_prev.ph);
+          if constexpr (!Pl::kSplitP) MbarWait(bar(Pl::kBarPv + sm_prev.st), sm_prev.ph);
           TmemFenceAfterSync();
           const float a = need ? alpha : 1.f;
           const bool clear = need && alpha == 0.f;
@@ -2035,6 +2126,7 @@ __global__ void __launch_bounds__(32 * 6, 2)
         Arrive(bar(Pl::kBarP + buf));
         sm_prev = sm_cur;
         sm_cur.Next();
+        have_prev = true;
       }
 
       // -------------------------------------------------------------- Epilogue (stages into sv!)
@@ -2356,6 +2448,14 @@ int LaunchPipePersistentConfig(const UmmaLaunchParams& lp, cudaStream_t stream) 
   return 1;
 }
 
+// The cta_group::2 pair body over two q-heads (umma_fwd_pair2.cuh): 0 = not taken, 1 = launched,
+// 2 = refused.
+#ifndef XATTN_FWD_PAIR2
+#define XATTN_FWD_PAIR2 1
+#endif
+template <class E>
+int LaunchPair2Persistent(const UmmaLaunchParams& lp, cudaStream_t stream);
+
 template <class E, int kD, int kDv>
 int TryLaunchPipe(const UmmaLaunchParams& lp, cudaStream_t stream) {
   PostAttemptErrorSlot() = cudaSuccess;
@@ -2369,7 +2469,14 @@ int TryLaunchPipe(const UmmaLaunchParams& lp, cudaStream_t stream) {
       (kD == 128 && kDv == 128) && !hp.strict && hp.q_segment == nullptr &&
       hp.scale_log2 > 0.f && (hp.row_lo == nullptr || lp.maps.tile128_bounds_ready);
   if constexpr (kD == 128 && kDv == 128) {
+    // Measured and not kept: the generic one-CTA body at (128,128) (Q in TMEM, 8 softmax warps)
+    // was 7% more cycles at 128-key tiles and far slower at 64 keys / 4 S buffers on full_32k_fwd.
     if (can_persist) {
+      if (XATTN_FWD_PAIR2) {
+        // Not taken (odd group) or refused (e.g. the cluster launch set-up failed): the 1-CTA
+        // persistent body below still serves the call.
+        if (LaunchPair2Persistent<E>(lp, stream) == 1) return 1;
+      }
       return LaunchPipePersistentConfig<E, 3, 128, 128>(lp, stream);
     }
     return LaunchPipeKernelConfig<E, 4, 3, 2, 128, 128, false, false, true, 2>(lp, 2, stream);
