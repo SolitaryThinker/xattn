@@ -17,7 +17,8 @@
 // Bits: each dK/dV element receives the same K = 16 query steps (queries ascending inside a tile,
 // heads ascending, tiles by NextTile) with the same operands as KvPipe's halves, and P / dS are
 // the same per-element expressions (PackBlockFull / PackBlockMasked split in two), so dK and dV
-// are KvPipe's bits. The launch is one CTA per 128-key tile (no persistent loop yet).
+// are KvPipe's bits. The plain launch with a kv_ljf_order is persistent (H12,
+// umma_bwd_kv_r128_persist.cuh); otherwise one CTA per 128-key tile.
 #pragma once
 
 #include "flash_sca/native/umma_bwd_kv_pipe.cuh"
@@ -755,7 +756,18 @@ __global__ void __launch_bounds__(kThreads, 1) BackwardKvR128Kernel(
   if (warp == 0) TmemDealloc(tbase, Pl::kAllocCols);
 }
 
+#include "flash_sca/native/umma_bwd_kv_r128_persist.cuh"
+
 }  // namespace kvr128
+
+// H12: env XATTN_KV_PERSIST=0 selects the one-CTA-per-tile launch (A/B); default persistent.
+inline bool KvR128PersistEnabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("XATTN_KV_PERSIST");
+    return v == nullptr || v[0] != '0';
+  }();
+  return XATTN_KV_R128_PERSIST != 0 && on;
+}
 
 // The companion launch in 128-query rounds: KvPipe's companion preflight, then this plan's SMEM.
 template <typename E>
@@ -823,6 +835,33 @@ bool LaunchUmmaBackwardKvR128PlainT(const UmmaLaunchParams& lp, cudaStream_t str
   const int64_t nkt = (p.total_length + kvpipe::kKeyRows - 1) / kvpipe::kKeyRows;
   if (nkt == 0) return true;  // no work (see LaunchUmmaBackwardDkdv)
   const int64_t total_tiles64 = nkt * p.kv_heads * p.batch;
+  // H12: persistent CTAs claim tiles of kv_ljf_order from lp.kv_counter (zeroed by the worklist
+  // builder every call); grid <= SMs at 1 CTA/SM, and no CTA waits on another.
+  if (lp.kv_ljf_order != nullptr && lp.kv_counter != nullptr && KvR128PersistEnabled()) {
+    static int cached_sms_dev = -1;
+    static int cached_sms = 0;
+    if (device != cached_sms_dev) {
+      q = cudaDeviceGetAttribute(&cached_sms, cudaDevAttrMultiProcessorCount, device);
+      if (q != cudaSuccess) dkdv_detail::RaiseCuda("flash_sca native bwd kv r128: SM count", q);
+      cached_sms_dev = device;
+    }
+    const auto pkernel = kvr128::BackwardKvR128PersistKernel<E>;
+    const cudaError_t pattr = cudaFuncSetAttribute(
+        pkernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Pl::kSmemBytes);
+    if (pattr != cudaSuccess) {
+      dkdv_detail::RaiseCuda("flash_sca native bwd kv r128: cudaFuncSetAttribute", pattr);
+    }
+    const int64_t g = total_tiles64 < cached_sms ? total_tiles64 : cached_sms;
+    KvPipeLaunch launch{};
+    launch.lp = lp;
+    pkernel<<<static_cast<unsigned>(g), kvr128::kThreads, Pl::kSmemBytes, stream>>>(launch);
+    const cudaError_t launched = cudaGetLastError();
+    if (launched != cudaSuccess) {
+      dkdv_detail::RaiseCuda("flash_sca native bwd kv r128: persistent launch", launched);
+    }
+    kvpipe::KvPipeLaunchCount().fetch_add(1, std::memory_order_relaxed);
+    return true;
+  }
   const dim3 grid = (lp.kv_ljf_order != nullptr)
                         ? dim3(static_cast<unsigned>(total_tiles64))
                         : dim3(static_cast<unsigned>(nkt), static_cast<unsigned>(p.kv_heads),

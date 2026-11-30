@@ -24,6 +24,10 @@ struct UmmaInputMaps {
   CUtensorMap prev_k{};
   CUtensorMap prev_v{};
   CUtensorMap dy{};
+  // The forward pair body (umma_fwd_pair2.cuh): k / prev_k with 32-row boxes (each CTA of a
+  // pair stages half of a 64-key tile). Encoded on forward calls only.
+  CUtensorMap k_half{};
+  CUtensorMap prev_k_half{};
   // The output map the forward's epilogue stores O through (TMA store, one box per 64-column
   // slab and 64 rows). Encoded only for a forward call whose body is the pipelined one; the
   // backward leaves it zero.
