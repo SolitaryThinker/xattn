@@ -1673,10 +1673,12 @@ __device__ __forceinline__ PersistTileInfo DecodePersistWork(const UmmaLaunchPar
   const int64_t shift = p.total_length - p.q_length;
   const int t1 = static_cast<int>(min(q_last + shift, p.total_length - 1) / 64);
   int min_lo, max_lo, min_hi;
+  int max_hi = static_cast<int>(min(q_last + shift, p.total_length - 1));
   if (lp.maps.tile128_bounds_ready && p.tile_bounds != nullptr) {
     const int64_t bqt = int64_t(b) * nqt + qt;
     const int4 tb = reinterpret_cast<const int4*>(p.tile_bounds + bqt * 4)[0];
     min_lo = tb.x;
+    max_hi = tb.y;
     max_lo = tb.z;
     min_hi = tb.w;
   } else {
@@ -1690,7 +1692,8 @@ __device__ __forceinline__ PersistTileInfo DecodePersistWork(const UmmaLaunchPar
     min_hi = full_rows ? static_cast<int>(min(pos0, p.total_length - 1)) : -1;
   }
   const int t0 = min_lo / 64;
-  return PersistTileInfo{b, qt, hq, kvh_i, t0, t1, t1 - t0 + 1, max_lo, min_hi, 1};
+  const int n = (min_lo <= max_hi && t0 <= t1) ? (t1 - t0 + 1) : 0;
+  return PersistTileInfo{b, qt, hq, kvh_i, t0, t1, n, max_lo, min_hi, 1};
 }
 
 template <class E, int kKS, int kW, int kWv>
@@ -1755,6 +1758,9 @@ __global__ void __launch_bounds__(32 * 6, 2)
           break;
         }
         const PersistTileInfo ti = DecodePersistWork(lp, wid);
+        if (ti.n <= 0 && tile_t > 0) {
+          MbarWait(bar(Pl::kBarOStoreDone), static_cast<uint32_t>((tile_t - 1) & 1));
+        }
         tile_ring[slot] = ti;
         Arrive(bar(Pl::kBarTile + slot));
 
@@ -1807,7 +1813,9 @@ __global__ void __launch_bounds__(32 * 6, 2)
         int jk = 0;
         for (; jk < ti.n && jk < kKS - 1; ++jk) load_k(jk);
         // Wait until previous tile's epilogue TMA store finished reading sv before loading V(0).
-        if (tile_t > 0) MbarWait(bar(Pl::kBarOStoreDone), static_cast<uint32_t>((tile_t - 1) & 1));
+        if (ti.n > 0 && tile_t > 0) {
+          MbarWait(bar(Pl::kBarOStoreDone), static_cast<uint32_t>((tile_t - 1) & 1));
+        }
         for (int j = 0; j < ti.n; ++j) {
           if (jk < ti.n) {
             load_k(jk);
@@ -1906,6 +1914,11 @@ __global__ void __launch_bounds__(32 * 6, 2)
       if (tile_ring[slot].valid == 0) break;
       const int n = tile_ring[slot].n;
       MbarWait(bar(Pl::kBarQ), static_cast<uint32_t>(tile_t & 1));
+      if (n <= 0) {
+        if (lane == 0) Arrive(bar(Pl::kBarQEmpty));
+        __syncwarp();
+        continue;
+      }
       if constexpr (Pl::kSplitP) {
         // Q dims 0..63 into TMEM: kQhSteps copies of one 16-deep k-step of every row
         // (tcgen05.cp 128x256b, 8 columns each) at the K-major SW128 descriptor offsets the SS
@@ -2131,8 +2144,10 @@ __global__ void __launch_bounds__(32 * 6, 2)
 
       // -------------------------------------------------------------- Epilogue (stages into sv!)
       const float inv = lsum > 0.f ? 1.f / lsum : 0.f;
-      MbarWait(bar(Pl::kBarPv + sm_prev.st), sm_prev.ph);
-      TmemFenceAfterSync();
+      if (ti.n > 0) {
+        MbarWait(bar(Pl::kBarPv + sm_prev.st), sm_prev.ph);
+        TmemFenceAfterSync();
+      }
       E* const stage = reinterpret_cast<E*>(sv);
       constexpr int kSlabElems = kPipeRows * 64;
 #pragma unroll 1

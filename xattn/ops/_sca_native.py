@@ -132,6 +132,74 @@ class Visibility:
     # costs one Python->C++ call instead of a chain of launches. Rows above kMaskMaxKeys keep
     # the ids route below, which computes the same integers.
     bos_mask: Optional[Tensor] = None
+    # Immutable per-microbatch native Blackwell VisibilityPlan and optional separate counter
+    # workspace (M1): when set, all row bounds, tile tables, and LJF worklists are prebuilt once
+    # per microbatch and reused across forward, AC recompute, and backward.
+    plan: Optional[object] = None
+    workspace: Optional[object] = None
+
+
+@torch.no_grad()
+def prepare_visibility(
+    bos_mask: Tensor,
+    q_length: int,
+    k_length: int,
+    prev_length: int,
+    chunk_size: int,
+    query_heads: int,
+    kv_heads: int,
+    *,
+    strict: bool = False,
+):
+    """Build an immutable per-microbatch native Blackwell VisibilityPlan."""
+    ops = _extension_ops()
+    if ops is None or not hasattr(ops, "_flash_sca_prepare_visibility"):
+        raise RuntimeError(
+            "prepare_visibility requires the native Blackwell FlashSCA extension "
+            "with _flash_sca_prepare_visibility support"
+        )
+    if not isinstance(bos_mask, Tensor) or not bos_mask.is_cuda:
+        raise ValueError("prepare_visibility requires a CUDA bool bos_mask tensor")
+    if not ops._flash_sca_native_available(bos_mask):
+        raise RuntimeError(
+            f"prepare_visibility requires an sm_103a Blackwell GPU; device={bos_mask.device}"
+        )
+    return ops._flash_sca_prepare_visibility(
+        bos_mask,
+        int(q_length),
+        int(k_length),
+        int(prev_length),
+        int(chunk_size),
+        int(query_heads),
+        int(kv_heads),
+        bool(strict),
+    )
+
+
+def _plan_visibility(
+    visibility_plan,
+    workspace,
+    q_segment_idx,
+    k_segment_idx,
+    segment_idx,
+    bos_mask,
+    reset_chunk_pos_per_seq: bool,
+    api_name: str,
+) -> Visibility:
+    if visibility_plan is None:
+        raise ValueError(f"{api_name}: workspace requires visibility_plan")
+    if (
+        bos_mask is not None
+        or segment_idx is not None
+        or q_segment_idx is not None
+        or k_segment_idx is not None
+    ):
+        raise ValueError(
+            f"{api_name}: visibility_plan is mutually exclusive with bos_mask and segment indices"
+        )
+    if reset_chunk_pos_per_seq:
+        raise ValueError(f"{api_name}: visibility_plan does not support reset_chunk_pos_per_seq=True")
+    return Visibility(plan=visibility_plan, workspace=workspace)
 
 
 def _validate_bos(bos_mask: Tensor, q: Tensor, total: int) -> None:
@@ -356,17 +424,22 @@ def _forward(q, k, v, prev_k, prev_v, chunk_size, scale, meta, strict, level):
         meta.q_segment_idx, meta.k_segment_idx, meta.segment_exact,
         meta.row_lo, meta.row_hi, bool(strict), level >= 1, None,
         bos_mask=meta.bos_mask,
+        visibility_plan=meta.plan,
+        workspace=meta.workspace,
     )
 
 
 def _backward(dy, q, k, v, prev_k, prev_v, y, lse, chunk_size, scale, meta, strict,
-              deterministic, fp32_kv_grads=False):
+              deterministic, fp32_kv_grads=False, delta=None):
     record_native_leaf("sca_bwd", q, 0)
     return _extension_ops()._flash_sca_native_bwd(
         dy, q, k, v, prev_k, prev_v, y, lse, chunk_size, scale,
         meta.q_segment_idx, meta.k_segment_idx, meta.segment_exact,
         meta.row_lo, meta.row_hi, bool(strict), bool(deterministic), bool(fp32_kv_grads),
         bos_mask=meta.bos_mask,
+        visibility_plan=meta.plan,
+        workspace=meta.workspace,
+        delta=delta,
     )
 
 
@@ -377,10 +450,13 @@ class _NativeFlashSCA(torch.autograd.Function):
         ctx.save_for_backward(q, k, v, prev_k, prev_v, y, lse)
         ctx.meta, ctx.chunk_size, ctx.scale = meta, chunk_size, scale
         ctx.deterministic = deterministic
+        ctx.plan_generation = meta.plan.generation if meta.plan is not None else None
         return y
 
     @staticmethod
     def backward(ctx, dy):
+        if ctx.meta.plan is not None and ctx.meta.plan.generation != ctx.plan_generation:
+            raise RuntimeError("FlashSCA VisibilityPlan changed between forward and backward")
         q, k, v, prev_k, prev_v, y, lse = ctx.saved_tensors
         dq, dk, dv, dpk, dpv = _backward(
             dy, q, k, v, prev_k, prev_v, y, lse, ctx.chunk_size, ctx.scale,
@@ -394,7 +470,8 @@ def _scale(q, scale):
 
 
 def flash_sca(q, k, v, chunk_size, scale, prev_k, prev_v, q_segment_idx, k_segment_idx, *,
-              segment_idx, bos_mask, reset_chunk_pos_per_seq, attn_method, deterministic):
+              segment_idx, bos_mask, reset_chunk_pos_per_seq, attn_method, deterministic,
+              visibility_plan=None, workspace=None):
     """Autograd FlashSCA on the native kernels at level 0.
 
     Level 1 never reaches this function: the public entry sends it to the
@@ -402,9 +479,15 @@ def flash_sca(q, k, v, chunk_size, scale, prev_k, prev_v, q_segment_idx, k_segme
     below and whose backward is the precision backend.
     """
     total = _validate(q, k, v, prev_k, prev_v, chunk_size, attn_method, "flash_sca")
-    meta = visibility(q, total, chunk_size, q_segment_idx=q_segment_idx,
-                      k_segment_idx=k_segment_idx, segment_idx=segment_idx,
-                      bos_mask=bos_mask, reset=reset_chunk_pos_per_seq)
+    if visibility_plan is not None or workspace is not None:
+        meta = _plan_visibility(
+            visibility_plan, workspace, q_segment_idx, k_segment_idx,
+            segment_idx, bos_mask, reset_chunk_pos_per_seq, "flash_sca",
+        )
+    else:
+        meta = visibility(q, total, chunk_size, q_segment_idx=q_segment_idx,
+                          k_segment_idx=k_segment_idx, segment_idx=segment_idx,
+                          bos_mask=bos_mask, reset=reset_chunk_pos_per_seq)
     return _NativeFlashSCA.apply(q, k, v, prev_k, prev_v, chunk_size, _scale(q, scale), meta,
                                  deterministic)
 
@@ -527,15 +610,16 @@ def fast_keys_size():
 @torch.no_grad()
 def flash_sca_fwd(q, k, v, chunk_size, scale, prev_k, prev_v, q_segment_idx, k_segment_idx, *,
                   segment_idx, bos_mask, reset_chunk_pos_per_seq, attn_method,
-                  high_precision_level, fast_backend=None):
+                  high_precision_level, fast_backend=None, visibility_plan=None, workspace=None):
     """Standalone forward: ``(y, lse)``; level 1 runs the high-precision softmax.
 
     ``fast_backend`` is the public entry's ``backend`` argument when it passed its checks for
     this call (mask_forward_fast's key needs it); the call's key is learned once it takes the
     mask route."""
-    if _mask_forward_route(q, k, v, prev_k, prev_v, chunk_size, bos_mask, q_segment_idx,
-                           k_segment_idx, segment_idx, reset_chunk_pos_per_seq, attn_method,
-                           high_precision_level):
+    if visibility_plan is None and workspace is None and _mask_forward_route(
+            q, k, v, prev_k, prev_v, chunk_size, bos_mask, q_segment_idx,
+            k_segment_idx, segment_idx, reset_chunk_pos_per_seq, attn_method,
+            high_precision_level):
         if fast_backend is not None:
             ops = _fast_ops()
             if ops is not None:
@@ -550,9 +634,15 @@ def flash_sca_fwd(q, k, v, chunk_size, scale, prev_k, prev_v, q_segment_idx, k_s
         return _extension_ops()._flash_sca_native_fwd_mask(
             q, k, v, prev_k, prev_v, chunk_size, _scale(q, scale), bos_mask)
     total = _validate(q, k, v, prev_k, prev_v, chunk_size, attn_method, "flash_sca_fwd")
-    meta = visibility(q, total, chunk_size, q_segment_idx=q_segment_idx,
-                      k_segment_idx=k_segment_idx, segment_idx=segment_idx,
-                      bos_mask=bos_mask, reset=reset_chunk_pos_per_seq)
+    if visibility_plan is not None or workspace is not None:
+        meta = _plan_visibility(
+            visibility_plan, workspace, q_segment_idx, k_segment_idx,
+            segment_idx, bos_mask, reset_chunk_pos_per_seq, "flash_sca_fwd",
+        )
+    else:
+        meta = visibility(q, total, chunk_size, q_segment_idx=q_segment_idx,
+                          k_segment_idx=k_segment_idx, segment_idx=segment_idx,
+                          bos_mask=bos_mask, reset=reset_chunk_pos_per_seq)
     return _forward(q, k, v, prev_k, prev_v, chunk_size, _scale(q, scale), meta, False,
                     high_precision_level)
 
@@ -560,7 +650,7 @@ def flash_sca_fwd(q, k, v, chunk_size, scale, prev_k, prev_v, q_segment_idx, k_s
 @torch.no_grad()
 def flash_sca_bwd(y_grad, q, k, v, y, lse, chunk_size, scale, prev_k, prev_v, q_segment_idx,
                   k_segment_idx, *, segment_idx, bos_mask, reset_chunk_pos_per_seq,
-                  attn_method, deterministic):
+                  attn_method, deterministic, visibility_plan=None, workspace=None, delta=None):
     """Standalone level-0 backward: ``(dq, dk, dv, dprev_k, dprev_v)``.
 
     B300 supports only deterministic SCA: the native backward always takes the
@@ -577,12 +667,18 @@ def flash_sca_bwd(y_grad, q, k, v, y, lse, chunk_size, scale, prev_k, prev_v, q_
     if (tuple(lse.shape) != (q.shape[0], q.shape[2], q.shape[1]) or lse.dtype != torch.float32
             or lse.device != q.device):
         raise ValueError("flash_sca_bwd lse must be FP32 [B, Hq, Nq] on Q's device")
-    meta = visibility(q, total, chunk_size, q_segment_idx=q_segment_idx,
-                      k_segment_idx=k_segment_idx, segment_idx=segment_idx,
-                      bos_mask=bos_mask, reset=reset_chunk_pos_per_seq,
-                      bos_in_call=(not reset_chunk_pos_per_seq and total <= _MASK_MAX_KEYS))
+    if visibility_plan is not None or workspace is not None:
+        meta = _plan_visibility(
+            visibility_plan, workspace, q_segment_idx, k_segment_idx,
+            segment_idx, bos_mask, reset_chunk_pos_per_seq, "flash_sca_bwd",
+        )
+    else:
+        meta = visibility(q, total, chunk_size, q_segment_idx=q_segment_idx,
+                          k_segment_idx=k_segment_idx, segment_idx=segment_idx,
+                          bos_mask=bos_mask, reset=reset_chunk_pos_per_seq,
+                          bos_in_call=(not reset_chunk_pos_per_seq and total <= _MASK_MAX_KEYS))
     return _backward(y_grad, q, k, v, prev_k, prev_v, y, lse, chunk_size, _scale(q, scale), meta,
-                     False, deterministic)
+                     False, deterministic, delta=delta)
 
 
 @torch.no_grad()

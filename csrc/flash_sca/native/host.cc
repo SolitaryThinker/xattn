@@ -30,6 +30,7 @@
 //   XATTN_SCA_LAYOUT          host.cc               LayoutOptIn()               grid layout instrument, generic forward
 //   XATTN_SCA_UMMA_FWD        host.cc               UmmaForwardArmOptIn()       forward body: unset | "0" | "1"
 //   XATTN_SCA_FWD_PIPE        umma_fwd_pipe_host.h  PipeArmValue()              forward body: the pipelined body
+//   XATTN_SCA_FWD_LD_RED      umma_fwd_pair2.cuh    pair2::CachedLdRedMode()    Pair2 forward TMEM max reduction: unset/"1"=x64 hw max (default), "2"=2x32 hw max, "0"=sw FMNMX3; once per process
 //   XATTN_FWD_PROBE           umma_fwd_pipe_host.h  ProbeHook()                 probe builds only: exact-name hook, refusal/fault injection
 //   XATTN_SCA_BWD_ARM         host.cc               BackwardArmOptIn()          backward plan arm: fused|split|generic|native
 //   XATTN_SCA_BWD             host.cc               BackwardArmOptIn()          retired; any non-empty value raises
@@ -143,6 +144,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -670,7 +672,7 @@ std::tuple<at::Tensor, at::Tensor> RowBoundsFromMask(const at::Tensor& mask, int
                                                      bool strict);
 void CheckRowBoundsMaskArgs(const at::Tensor& mask, int64_t q_length, int64_t total,
                             int64_t chunk_size);
-void LaunchRowBoundsMaskInto(const at::Tensor& mask_c, int64_t q_length, int64_t total,
+void LaunchRowBoundsMaskInto(const at::Tensor& mask, int64_t q_length, int64_t total,
                              int64_t chunk_size, bool strict, int32_t* lo, int32_t* hi,
                              cudaStream_t stream, int32_t* tile_bounds_out = nullptr,
                              bool tile128 = false);
@@ -681,17 +683,241 @@ at::Tensor EmptyCuda(at::IntArrayRef size, at::ScalarType dtype, at::Device devi
   return at::detail::empty_cuda(size, dtype, device, std::nullopt);
 }
 
+// ---------------------------------------------------------------- M1 VisibilityPlan & Workspace
+constexpr int64_t AlignPlanInts(int64_t n) { return (n + 63) & ~int64_t{63}; }
+
+struct VisibilitySpec {
+  int device = -1;
+  int64_t B = 0, Nq = 0, Nk = 0, P = 0, C = 0, Hq = 0, Hkv = 0;
+  bool strict = false;
+
+  int64_t Nt() const { return Nk + P; }
+  int64_t Q64() const { return (Nq + 63) / 64; }
+  int64_t Q128() const { return (Nq + 127) / 128; }
+  int64_t K64() const { return (Nt() + 63) / 64; }
+  int64_t K128() const { return (Nt() + 127) / 128; }
+};
+
+struct InvocationWorkspace {
+  static constexpr uint32_t kCapacity = 1024;
+
+  at::Tensor arena;
+  c10::cuda::CUDAStream owner;
+  uint32_t cursor = 0;
+  int device = -1;
+
+  explicit InvocationWorkspace(c10::cuda::CUDAStream s)
+      : arena(EmptyCuda({static_cast<int64_t>(kCapacity)}, at::kInt, s.device())),
+        owner(s),
+        device(static_cast<int>(s.device_index())) {}
+
+  void CheckStream() const {
+    TORCH_CHECK(c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(device)) == owner,
+                "native FlashSCA InvocationWorkspace used on a different CUDA stream than its owner");
+  }
+
+  void Reset() {
+    c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
+    c10::cuda::CUDAStream cur =
+        c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(device));
+    owner = cur;
+    C10_CUDA_CHECK(cudaMemsetAsync(arena.data_ptr(), 0, kCapacity * sizeof(uint32_t), cur.stream()));
+    cursor = 0;
+  }
+
+  unsigned int* Reserve(uint32_t n) {
+    CheckStream();
+    TORCH_CHECK(n > 0 && n <= kCapacity, "native FlashSCA workspace reservation out of range");
+    if (cursor > kCapacity - n) Reset();
+    auto* result = reinterpret_cast<unsigned int*>(arena.data_ptr<int32_t>()) + cursor;
+    cursor += n;
+    return result;
+  }
+};
+
+struct NativeVisibilityPlan {
+  VisibilitySpec spec;
+  at::Tensor storage;
+  InvocationWorkspace workspace;
+
+  int32_t* lo = nullptr;
+  int32_t* hi = nullptr;
+  int32_t* tile64 = nullptr;
+  int32_t* tile128 = nullptr;
+  int32_t* fwd_order = nullptr;
+  int32_t* range64 = nullptr;
+  int32_t* kv_order = nullptr;
+  int32_t* dq_order = nullptr;
+
+  uint64_t generation = 0;
+  bool valid = false;
+
+  NativeVisibilityPlan(VisibilitySpec s, c10::cuda::CUDAStream stream)
+      : spec(s), workspace(stream) {}
+  NativeVisibilityPlan(const NativeVisibilityPlan&) = delete;
+  NativeVisibilityPlan& operator=(const NativeVisibilityPlan&) = delete;
+
+  at::Tensor DebugStorageCopy() const { return storage.clone(); }
+};
+
+void RefreshVisibilityPlan(NativeVisibilityPlan& plan, const at::Tensor& mask) {
+  const VisibilitySpec& s = plan.spec;
+  plan.valid = false;
+  c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(s.device));
+  CheckRowBoundsMaskArgs(mask, s.Nq, s.Nt(), s.C);
+  TORCH_CHECK(static_cast<int>(mask.get_device()) == s.device,
+              "native FlashSCA VisibilityPlan refresh_: mask device mismatch");
+  TORCH_CHECK(mask.size(0) == s.B,
+              "native FlashSCA VisibilityPlan refresh_: mask batch mismatch");
+  c10::cuda::CUDAStream cur =
+      c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(s.device));
+  cudaStream_t stream = cur.stream();
+
+  Params p{};
+  p.batch = s.B;
+  p.q_length = s.Nq;
+  p.k_length = s.Nk;
+  p.prev_length = s.P;
+  p.total_length = s.Nt();
+  p.query_heads = s.Hq;
+  p.kv_heads = s.Hkv;
+  p.group = s.Hq / s.Hkv;
+  p.chunk = s.C;
+  p.strict = s.strict;
+  p.row_lo = plan.lo;
+  p.row_hi = plan.hi;
+  p.tile_bounds = plan.tile64;
+  p.tile_count = s.Q64();
+  p.key_tile_range = plan.range64;
+  p.key_tile_count = s.K64();
+
+  if (s.B > 0) {
+    LaunchRowBoundsMaskInto(mask, s.Nq, s.Nt(), s.C, s.strict, plan.lo, plan.hi, stream,
+                            plan.tile64, /*tile128=*/false);
+    LaunchTile128BoundsAndFwdLjf(p, plan.tile128, plan.fwd_order, /*fwd_counter=*/nullptr, stream);
+    LaunchKeyRangeAndLjf(p, /*tile_bounds_ready=*/true, plan.kv_order, plan.dq_order,
+                         /*kv_counter=*/nullptr, /*dq_counter=*/nullptr, stream);
+  }
+  plan.workspace.Reset();
+  ++plan.generation;
+  plan.valid = true;
+}
+
+std::unique_ptr<NativeVisibilityPlan> PrepareVisibilityPlan(
+    const at::Tensor& bos_mask, int64_t q_length, int64_t k_length, int64_t prev_length,
+    int64_t chunk_size, int64_t query_heads, int64_t kv_heads, bool strict) {
+  TORCH_CHECK(bos_mask.is_cuda(), "native FlashSCA VisibilityPlan requires a CUDA bos_mask");
+  TORCH_CHECK(bos_mask.dim() == 2 && bos_mask.scalar_type() == at::kBool,
+              "native FlashSCA VisibilityPlan requires bool [B, Nt] bos_mask");
+  TORCH_CHECK(k_length > 0 && prev_length >= 0,
+              "native FlashSCA VisibilityPlan requires k_length > 0 and prev_length >= 0");
+  const int64_t Nt = k_length + prev_length;
+  TORCH_CHECK(q_length > 0 && q_length <= k_length && q_length <= Nt,
+              "native FlashSCA VisibilityPlan requires 0 < q_length <= k_length");
+  TORCH_CHECK(query_heads > 0 && kv_heads > 0 && query_heads % kv_heads == 0,
+              "native FlashSCA VisibilityPlan requires query_heads % kv_heads == 0");
+  TORCH_CHECK(Nt < (int64_t(1) << 31) - 64 && bos_mask.size(0) <= 65535 && query_heads <= 65535,
+              "native FlashSCA VisibilityPlan problem exceeds launch limits");
+  CheckRowBoundsMaskArgs(bos_mask, q_length, Nt, chunk_size);
+
+  c10::cuda::CUDAGuard guard(bos_mask.device());
+  const int dev = static_cast<int>(bos_mask.get_device());
+  VisibilitySpec s{};
+  s.device = dev;
+  s.B = bos_mask.size(0);
+  s.Nq = q_length;
+  s.Nk = k_length;
+  s.P = prev_length;
+  s.C = chunk_size;
+  s.Hq = query_heads;
+  s.Hkv = kv_heads;
+  s.strict = strict;
+
+  c10::cuda::CUDAStream cur =
+      c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev));
+  auto plan = std::make_unique<NativeVisibilityPlan>(s, cur);
+
+  const int64_t q_pairs = s.B * s.Q128();
+  const int64_t kv_pairs = s.B * s.K128();
+  const bool q_ok = q_pairs > 0 && q_pairs <= 2048;
+  const bool kv_ok = kv_pairs > 0 && kv_pairs <= 2048 && s.B <= 64 && s.Hkv <= 256 &&
+                     s.K128() <= 65535 && kv_pairs * s.Hkv <= 65536;
+
+  const std::array<int64_t, 8> sizes{
+      s.B * s.Nq,
+      s.B * s.Nq,
+      4 * s.B * s.Q64(),
+      4 * q_pairs,
+      (q_ok && !s.strict) ? q_pairs : 0,
+      2 * s.B * s.K64(),
+      kv_ok ? kv_pairs * s.Hkv : 0,
+      q_ok ? q_pairs : 0,
+  };
+  int64_t total_ints = 0;
+  for (int64_t n : sizes) total_ints += AlignPlanInts(n);
+  plan->storage = EmptyCuda({total_ints}, at::kInt, bos_mask.device());
+  int32_t* const base = total_ints > 0 ? plan->storage.data_ptr<int32_t>() : nullptr;
+  TORCH_CHECK(total_ints == 0 || (reinterpret_cast<uintptr_t>(base) & 255u) == 0u,
+              "native FlashSCA VisibilityPlan storage is not 256-byte aligned");
+
+  int64_t offset = 0;
+  auto take = [&](int idx) -> int32_t* {
+    const int64_t n = sizes[idx];
+    int32_t* ptr = n > 0 ? (base + offset) : nullptr;
+    offset += AlignPlanInts(n);
+    return ptr;
+  };
+  plan->lo = take(0);
+  plan->hi = take(1);
+  plan->tile64 = take(2);
+  plan->tile128 = take(3);
+  plan->fwd_order = take(4);
+  plan->range64 = take(5);
+  plan->kv_order = take(6);
+  plan->dq_order = take(7);
+  TORCH_INTERNAL_ASSERT(offset == total_ints);
+
+  RefreshVisibilityPlan(*plan, bos_mask);
+  return plan;
+}
+
+void ValidatePlan(const NativeVisibilityPlan& plan, const Params& p, const at::Tensor& q,
+                  const InvocationWorkspace* ws) {
+  TORCH_CHECK(plan.valid, "native FlashSCA VisibilityPlan is invalid (failed prior refresh_)");
+  const VisibilitySpec& s = plan.spec;
+  TORCH_CHECK(static_cast<int>(q.get_device()) == s.device && p.batch == s.B &&
+                  p.q_length == s.Nq && p.k_length == s.Nk && p.prev_length == s.P &&
+                  p.total_length == s.Nt() && p.chunk == s.C && p.query_heads == s.Hq &&
+                  p.kv_heads == s.Hkv && p.strict == s.strict,
+              "native FlashSCA VisibilityPlan does not match this invocation");
+  if (ws != nullptr) {
+    TORCH_CHECK(ws->device == s.device,
+                "native FlashSCA InvocationWorkspace device mismatch");
+    ws->CheckStream();
+  }
+}
+
 std::tuple<at::Tensor, at::Tensor> Forward(
     const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const OptionalTensor& prev_k,
     const OptionalTensor& prev_v, int64_t chunk_size, double scale,
     const OptionalTensor& q_segment, const OptionalTensor& k_segment,
     const OptionalTensor& segment_exact, const OptionalTensor& row_lo,
     const OptionalTensor& row_hi, bool strict, bool subtract_before_scale,
-    const OptionalTensor& output_state, const OptionalTensor& bos_mask) {
+    const OptionalTensor& output_state, const OptionalTensor& bos_mask,
+    NativeVisibilityPlan* visibility_plan = nullptr, InvocationWorkspace* workspace = nullptr) {
   c10::cuda::CUDAGuard guard(q.device());
   // Both forward arms, parsed ONCE for this call and first: every refusal of an arm value, or of
   // a combination of the two, raises here, before anything is allocated (ParseForwardArms).
   const ForwardArms arms = ParseForwardArms();
+  if (visibility_plan != nullptr) {
+    TORCH_CHECK(!bos_mask.has_value() && !row_lo.has_value() && !row_hi.has_value() &&
+                    !q_segment.has_value() && !k_segment.has_value() && !segment_exact.has_value(),
+                "native FlashSCA takes a VisibilityPlan or explicit mask/bounds/segments, not both");
+  }
+  InvocationWorkspace* const active_ws =
+      visibility_plan != nullptr
+          ? (workspace != nullptr ? workspace : &visibility_plan->workspace)
+          : nullptr;
   // A BOS mask given here is the whole metadata boundary: this call derives the row bounds from
   // it in one metadata launch, so the caller passes no bounds and makes no metadata call.
   //
@@ -745,6 +971,13 @@ std::tuple<at::Tensor, at::Tensor> Forward(
   Prepared prepared = PrepareCommon(q, k, v, prev_k, prev_v, chunk_size, scale, q_segment,
                                     k_segment, segment_exact, row_lo, row_hi, strict);
   Params& p = prepared.params;
+  if (visibility_plan != nullptr) {
+    ValidatePlan(*visibility_plan, p, q, active_ws);
+    p.row_lo = visibility_plan->lo;
+    p.row_hi = visibility_plan->hi;
+    p.tile_bounds = visibility_plan->tile64;
+    p.tile_count = visibility_plan->spec.Q64();
+  }
   if (mask_meta.defined()) {
     CheckDevice(mask_meta, q, "row bounds");
     prepared.row_lo = mask_meta;  // holds the storage of the three arrays to the end of the call
@@ -816,10 +1049,14 @@ std::tuple<at::Tensor, at::Tensor> Forward(
   // tile128_bounds + LJF worklist buffer and populate it in one launch right before LaunchForward
   // so F2 Persistent LJF Forward activates on both bos_mask and precomputed row_bounds routes.
   const bool row_bounds_persist_meta =
-      !mask_meta.defined() && body == umma::fwdpipe::ForwardBody::kPipe &&
-      p.row_lo != nullptr && p.q_segment == nullptr && !p.strict &&
-      QkBucket(p.qk_dim) == 128 && ValueBucket(p.value_dim) == 128;
-  if (mask_meta.defined()) {
+      visibility_plan == nullptr && !mask_meta.defined() &&
+      body == umma::fwdpipe::ForwardBody::kPipe && p.row_lo != nullptr &&
+      p.q_segment == nullptr && !p.strict && QkBucket(p.qk_dim) == 128 &&
+      ValueBucket(p.value_dim) == 128;
+  if (visibility_plan != nullptr) {
+    // Immutable M1 plan: p.tile_bounds stays tile64 (for kLeaf/kGeneric/refusal fallback);
+    // kPipe receives plan->tile128 via maps.planned_tile128 below.
+  } else if (mask_meta.defined()) {
     p.tile_bounds = meta_tiles;
   } else if (row_bounds_persist_meta) {
     const int64_t nqt128 = (p.q_length + 127) / 128;
@@ -857,9 +1094,16 @@ std::tuple<at::Tensor, at::Tensor> Forward(
       umma_call.launch.maps.y =
           umma::CachedInputMap(umma::bwd_host::MakeOperand(y), p.element, p.batch, p.q_length,
                                p.query_heads, p.value_dim, dev);
-      umma_call.launch.maps.tile128_bounds_ready = use_tile128_meta;
-      umma_call.launch.maps.fwd_ljf_order = fwd_ljf_ptr;
-      umma_call.launch.maps.fwd_counter = fwd_cnt_ptr;
+      if (visibility_plan != nullptr) {
+        umma_call.launch.maps.planned_tile128 = visibility_plan->tile128;
+        umma_call.launch.maps.tile128_bounds_ready = (visibility_plan->tile128 != nullptr);
+        umma_call.launch.maps.fwd_ljf_order = visibility_plan->fwd_order;
+        umma_call.launch.maps.fwd_counter = active_ws->Reserve(1);
+      } else {
+        umma_call.launch.maps.tile128_bounds_ready = use_tile128_meta;
+        umma_call.launch.maps.fwd_ljf_order = fwd_ljf_ptr;
+        umma_call.launch.maps.fwd_counter = fwd_cnt_ptr;
+      }
     }
     p.umma_maps = &umma_call.launch.maps;
   }
@@ -872,18 +1116,21 @@ std::tuple<at::Tensor, at::Tensor> Forward(
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream(q.get_device());
   // Launch fast 1-wave RowBoundsKernel<2> (+ tile128_bounds) & BuildFwdLjf right before
   // LaunchForward (after host TMA descriptor lookup) so there is zero host bubble.
-  if (bos_mask) {
-    const bool emit_tile128 = (body == umma::fwdpipe::ForwardBody::kPipe && use_tile128_meta);
-    LaunchRowBoundsMaskInto(mask_c, p.q_length, mask_total, chunk_size, strict, meta_lo, meta_hi,
-                            stream, emit_tile128 ? meta_tiles : nullptr, /*tile128=*/emit_tile128);
-    if (body == umma::fwdpipe::ForwardBody::kPipe && fwd_ljf_ptr != nullptr) {
-      LaunchBuildFwdLjf(meta_tiles, fwd_ljf_ptr, fwd_cnt_ptr, p.batch, p.q_length,
-                        p.total_length, stream);
+  if (visibility_plan == nullptr) {
+    if (bos_mask) {
+      const bool emit_tile128 = (body == umma::fwdpipe::ForwardBody::kPipe && use_tile128_meta);
+      LaunchRowBoundsMaskInto(mask_c, p.q_length, mask_total, chunk_size, strict, meta_lo, meta_hi,
+                              stream, emit_tile128 ? meta_tiles : nullptr,
+                              /*tile128=*/emit_tile128);
+      if (body == umma::fwdpipe::ForwardBody::kPipe && fwd_ljf_ptr != nullptr) {
+        LaunchBuildFwdLjf(meta_tiles, fwd_ljf_ptr, fwd_cnt_ptr, p.batch, p.q_length,
+                          p.total_length, stream);
+      }
+    } else if (row_bounds_persist_meta && use_tile128_meta) {
+      LaunchTile128BoundsAndFwdLjf(p, meta_tiles, fwd_ljf_ptr, fwd_cnt_ptr, stream);
     }
-  } else if (row_bounds_persist_meta && use_tile128_meta) {
-    LaunchTile128BoundsAndFwdLjf(p, meta_tiles, fwd_ljf_ptr, fwd_cnt_ptr, stream);
+    if (body != umma::fwdpipe::ForwardBody::kPipe) LaunchTileBounds(p, stream);
   }
-  if (body != umma::fwdpipe::ForwardBody::kPipe) LaunchTileBounds(p, stream);
   {
     // The resolved body, visible to the launch site for exactly this call's launches.
     const umma::fwdpipe::ScopedForwardBody resolved(body);
@@ -1121,6 +1368,7 @@ void ForwardFastLearn(XATTN_FAST_ARGS) {
 
 struct CachedBwdSync {
   int dev = -1;
+  int fork_dev = -1;
   cudaEvent_t start = nullptr;
   cudaEvent_t meta_done = nullptr;
   cudaStream_t meta_stream = nullptr;
@@ -1131,23 +1379,28 @@ struct CachedBwdSync {
     if (meta_stream) (void)cudaStreamDestroy(meta_stream);
     if (dq_stream) (void)cudaStreamDestroy(dq_stream);
   }
+  void EnsureFork(int device) {
+    if (fork_dev == device && dq_stream != nullptr) return;
+    if (dq_stream) (void)cudaStreamDestroy(dq_stream);
+    dq_stream = nullptr;
+    C10_CUDA_CHECK(cudaStreamCreateWithFlags(&dq_stream, cudaStreamNonBlocking));
+    fork_dev = device;
+  }
   void Ensure(int device) {
-    if (dev == device && start != nullptr && meta_done != nullptr &&
-        meta_stream != nullptr && dq_stream != nullptr) {
+    EnsureFork(device);
+    if (dev == device && start != nullptr && meta_done != nullptr && meta_stream != nullptr) {
       return;
     }
     if (start) (void)cudaEventDestroy(start);
     if (meta_done) (void)cudaEventDestroy(meta_done);
     if (meta_stream) (void)cudaStreamDestroy(meta_stream);
-    if (dq_stream) (void)cudaStreamDestroy(dq_stream);
     start = meta_done = nullptr;
-    meta_stream = dq_stream = nullptr;
+    meta_stream = nullptr;
     C10_CUDA_CHECK(cudaEventCreateWithFlags(&start, cudaEventDisableTiming));
     C10_CUDA_CHECK(cudaEventCreateWithFlags(&meta_done, cudaEventDisableTiming));
     int least_prio = 0, greatest_prio = 0;
     C10_CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio));
     C10_CUDA_CHECK(cudaStreamCreateWithPriority(&meta_stream, cudaStreamNonBlocking, greatest_prio));
-    C10_CUDA_CHECK(cudaStreamCreateWithFlags(&dq_stream, cudaStreamNonBlocking));
     dev = device;
   }
 };
@@ -1163,7 +1416,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
     const at::Tensor& lse, int64_t chunk_size, double scale, const OptionalTensor& q_segment,
     const OptionalTensor& k_segment, const OptionalTensor& segment_exact,
     const OptionalTensor& row_lo, const OptionalTensor& row_hi, bool strict,
-    bool requested_deterministic, bool fp32_kv_grads, const OptionalTensor& bos_mask) {
+    bool requested_deterministic, bool fp32_kv_grads, const OptionalTensor& bos_mask,
+    NativeVisibilityPlan* visibility_plan = nullptr, InvocationWorkspace* workspace = nullptr,
+    const OptionalTensor& given_delta = std::nullopt) {
   // B300 supports only deterministic SCA: every backward takes the fixed-order schedule
   // (kFusedKey family, row-owned direct dQ, no FP32 atomic dQ accumulator) whatever the
   // caller's flag says. The flag stays in the signature for API compatibility only.
@@ -1184,6 +1439,15 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
               std::string(dq_pipe_value != nullptr ? dq_pipe_value : ""), "'");
   c10::cuda::CUDAGuard guard(q.device());
   const int dev = static_cast<int>(q.get_device());
+  if (visibility_plan != nullptr) {
+    TORCH_CHECK(!bos_mask.has_value() && !row_lo.has_value() && !row_hi.has_value() &&
+                    !q_segment.has_value() && !k_segment.has_value() && !segment_exact.has_value(),
+                "native FlashSCA takes a VisibilityPlan or explicit mask/bounds/segments, not both");
+  }
+  InvocationWorkspace* const active_ws =
+      visibility_plan != nullptr
+          ? (workspace != nullptr ? workspace : &visibility_plan->workspace)
+          : nullptr;
   // A BOS mask given here is the whole metadata boundary: fused RowBounds(+TileBounds) +
   // BuildKeyRangeAndLjf run on a high-priority metadata stream in parallel with Delta.
   at::Tensor mask_c;
@@ -1201,6 +1465,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
   Prepared prepared = PrepareCommon(q, k, v, prev_k, prev_v, chunk_size, scale, q_segment,
                                     k_segment, segment_exact, row_lo, row_hi, strict);
   Params& p = prepared.params;
+  if (visibility_plan != nullptr) {
+    ValidatePlan(*visibility_plan, p, q, active_ws);
+  }
   if (bos_mask) {
     CheckDevice(mask_c, q, "row bounds");
   }
@@ -1216,6 +1483,14 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
               "native FlashSCA saved output must be [B,Nq,Hq,Dv] in Q's dtype or FP32");
   TORCH_CHECK(lse.scalar_type() == at::kFloat && lse.sizes() == at::IntArrayRef(lse_shape),
               "native FlashSCA lse must be FP32 [B,Hq,Nq]");
+  if (given_delta) {
+    CheckDevice(*given_delta, q, "delta");
+    TORCH_CHECK(given_delta->scalar_type() == at::kFloat && given_delta->is_contiguous() &&
+                    given_delta->sizes() == at::IntArrayRef(lse_shape) &&
+                    (given_delta->numel() == 0 ||
+                     (reinterpret_cast<uintptr_t>(given_delta->data_ptr()) & 15u) == 0u),
+                "native FlashSCA delta must be contiguous, 16-byte aligned FP32 [B,Hq,Nq]");
+  }
   at::Tensor dy_c = PrepareContiguous(dy);
   at::Tensor saved_c = PrepareContiguous(saved);
   at::Tensor lse_c = lse.contiguous();
@@ -1246,8 +1521,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
   p.dv = dv.data_ptr();
   if (p.batch == 0) return {dq, dk, dv, dprev_k, dprev_v};
 
-  auto delta = EmptyCuda({p.batch, p.query_heads, p.q_length}, at::kFloat, q.device());
+  at::Tensor delta = given_delta
+                         ? *given_delta
+                         : EmptyCuda({p.batch, p.query_heads, p.q_length}, at::kFloat, q.device());
   p.delta = delta.data_ptr<float>();
+  p.delta_source = given_delta ? DeltaSource::kPrecomputed : DeltaSource::kCompute;
 
   // The arm decides whether dQ is reduced inside the dK/dV kernels. Hoisted above metadata
   // allocation so any invalid/retired env raises before device allocations.
@@ -1257,49 +1535,65 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
   const bool require_native = request.require_native;
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
 
-  // Single combined int32 metadata allocation: [row_lo | row_hi | tile_bounds | key_tile_range | worklist].
-  constexpr int64_t kAlignInts = 64;
-  auto align_up = [](int64_t n) -> int64_t {
-    return (n + kAlignInts - 1) / kAlignInts * kAlignInts;
-  };
-  const bool has_mask = bos_mask.has_value();
-  const bool has_bounds = has_mask || (p.row_lo != nullptr);
-  const int64_t row_span = has_mask ? align_up(p.batch * p.q_length) : 0;
-  const int64_t tb_span = align_up(p.batch * p.tile_count * 4);
-  const int64_t kt_count = has_bounds ? (p.total_length + 63) / 64 : 0;
-  const int64_t kt_span = has_bounds ? align_up(p.batch * kt_count * 2) : 0;
-  const int64_t nkt = (p.total_length + 127) / 128;
-  const int64_t kv_pairs = p.batch * nkt;
-  const int64_t total_kv_tiles = kv_pairs * p.kv_heads;
-  const int64_t q_pairs = p.batch * ((p.q_length + 127) / 128);
-  const bool use_kv_sched = (!p.key_grads_fp32 && kv_pairs > 0 && kv_pairs <= 2048 &&
-                             p.batch <= 64 && p.kv_heads <= 256 && nkt <= 65535 &&
-                             total_kv_tiles <= 65536);
-  const bool use_q_ljf = (q_pairs > 0 && q_pairs <= 2048);
-  const int64_t kv_wl_ints = use_kv_sched ? total_kv_tiles : 0;
-  const int64_t q_wl_ints = use_q_ljf ? q_pairs : 0;
-  const int64_t wl_ints = kv_wl_ints + q_wl_ints + 2;
-  const int64_t total_meta_ints = 2 * row_span + tb_span + kt_span + align_up(wl_ints);
-  at::Tensor bwd_meta = EmptyCuda({total_meta_ints}, at::kInt, q.device());
-  int32_t* cursor = bwd_meta.data_ptr<int32_t>();
+  at::Tensor bwd_meta;
+  const bool has_mask = (visibility_plan == nullptr) && bos_mask.has_value();
   int32_t* mask_lo_ptr = nullptr;
   int32_t* mask_hi_ptr = nullptr;
-  if (has_mask) {
-    mask_lo_ptr = cursor;
-    cursor += row_span;
-    mask_hi_ptr = cursor;
-    cursor += row_span;
-    p.row_lo = mask_lo_ptr;
-    p.row_hi = mask_hi_ptr;
+  int32_t* wl_base = nullptr;
+  bool use_kv_sched = false;
+  bool use_q_ljf = false;
+  int64_t kv_wl_ints = 0;
+  int64_t q_wl_ints = 0;
+
+  if (visibility_plan != nullptr) {
+    p.row_lo = visibility_plan->lo;
+    p.row_hi = visibility_plan->hi;
+    p.tile_bounds = visibility_plan->tile64;
+    p.tile_count = visibility_plan->spec.Q64();
+    p.key_tile_range = visibility_plan->range64;
+    p.key_tile_count = visibility_plan->spec.K64();
+  } else {
+    // Single combined int32 metadata allocation: [row_lo | row_hi | tile_bounds | key_tile_range | worklist].
+    constexpr int64_t kAlignInts = 64;
+    auto align_up = [](int64_t n) -> int64_t {
+      return (n + kAlignInts - 1) / kAlignInts * kAlignInts;
+    };
+    const bool has_bounds = has_mask || (p.row_lo != nullptr);
+    const int64_t row_span = has_mask ? align_up(p.batch * p.q_length) : 0;
+    const int64_t tb_span = align_up(p.batch * p.tile_count * 4);
+    const int64_t kt_count = has_bounds ? (p.total_length + 63) / 64 : 0;
+    const int64_t kt_span = has_bounds ? align_up(p.batch * kt_count * 2) : 0;
+    const int64_t nkt = (p.total_length + 127) / 128;
+    const int64_t kv_pairs = p.batch * nkt;
+    const int64_t total_kv_tiles = kv_pairs * p.kv_heads;
+    const int64_t q_pairs = p.batch * ((p.q_length + 127) / 128);
+    use_kv_sched = (!p.key_grads_fp32 && kv_pairs > 0 && kv_pairs <= 2048 &&
+                    p.batch <= 64 && p.kv_heads <= 256 && nkt <= 65535 &&
+                    total_kv_tiles <= 65536);
+    use_q_ljf = (q_pairs > 0 && q_pairs <= 2048);
+    kv_wl_ints = use_kv_sched ? total_kv_tiles : 0;
+    q_wl_ints = use_q_ljf ? q_pairs : 0;
+    const int64_t wl_ints = kv_wl_ints + q_wl_ints + 2;
+    const int64_t total_meta_ints = 2 * row_span + tb_span + kt_span + align_up(wl_ints);
+    bwd_meta = EmptyCuda({total_meta_ints}, at::kInt, q.device());
+    int32_t* cursor = bwd_meta.data_ptr<int32_t>();
+    if (has_mask) {
+      mask_lo_ptr = cursor;
+      cursor += row_span;
+      mask_hi_ptr = cursor;
+      cursor += row_span;
+      p.row_lo = mask_lo_ptr;
+      p.row_hi = mask_hi_ptr;
+    }
+    p.tile_bounds = cursor;
+    cursor += tb_span;
+    if (has_bounds) {
+      p.key_tile_count = kt_count;
+      p.key_tile_range = cursor;
+      cursor += kt_span;
+    }
+    wl_base = cursor;
   }
-  p.tile_bounds = cursor;
-  cursor += tb_span;
-  if (has_bounds) {
-    p.key_tile_count = kt_count;
-    p.key_tile_range = cursor;
-    cursor += kt_span;
-  }
-  int32_t* wl_base = cursor;
 
   bwd_host::BackwardUmma umma;
   if (!force_generic) {
@@ -1319,9 +1613,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
                 "native FlashSCA backward: invalid prepared call: ", reason ? reason : "unknown");
   } else {
     phases.arm = arm;
+    phases.delta_source = p.delta_source;
     phases.deterministic = deterministic;
     phases.plan = umma::MakeBackwardPlan(
         umma::BackwardFamily::kFusedKey, true);  // always direct: B300 is deterministic-only
+    if (given_delta) {
+      phases.generic_stages &= ~static_cast<unsigned>(kStageDelta);
+    }
   }
   const bool native_products = use_phase_driver &&
       ((phases.native.dq && phases.native.dkdv) || phases.native.dkdv_atomic_dq);
@@ -1348,7 +1646,20 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
       LaunchRowBoundsMaskInto(mask_c, p.q_length, mask_c.size(1), chunk_size, strict,
                               mask_lo_ptr, mask_hi_ptr, stream);
     }
-    LaunchBackward(p, stream);
+    if (visibility_plan == nullptr && !given_delta) {
+      LaunchBackward(p, stream);
+    } else {
+      if (visibility_plan == nullptr) {
+        LaunchTileBoundsAndKeyRange(p, stream);
+      }
+      if (!given_delta) {
+        LaunchDeltaOnly(p, stream);
+        RecordPhase(Phase::kDelta, Body::kScalar, Body::kScalar, State::kRan);
+      } else {
+        RecordPhase(Phase::kDelta, Body::kNone, Body::kNone, State::kSkipped);
+      }
+      LaunchBackwardStages(p, stream, kStageDq | kStageDkdv);
+    }
     if (dq_accum.defined()) {
       dq.copy_(dq_accum.mul_(p.scale));
     }
@@ -1364,10 +1675,22 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
     dq_accum = at::zeros(dq.sizes(), q.options().dtype(at::kFloat));
     p.dq_accum = dq_accum.data_ptr<float>();
   }
-  int32_t* kv_ljf_ptr = use_kv_sched ? wl_base : nullptr;
-  int32_t* q_ljf_ptr = use_q_ljf ? (wl_base + kv_wl_ints) : nullptr;
-  unsigned int* kv_cnt_ptr = reinterpret_cast<unsigned int*>(wl_base + kv_wl_ints + q_wl_ints);
-  unsigned int* dq_cnt_ptr = kv_cnt_ptr + 1;
+  int32_t* kv_ljf_ptr = nullptr;
+  int32_t* q_ljf_ptr = nullptr;
+  unsigned int* kv_cnt_ptr = nullptr;
+  unsigned int* dq_cnt_ptr = nullptr;
+  if (visibility_plan != nullptr) {
+    unsigned int* counters = active_ws->Reserve(2);
+    kv_ljf_ptr = p.key_grads_fp32 ? nullptr : visibility_plan->kv_order;
+    q_ljf_ptr = visibility_plan->dq_order;
+    kv_cnt_ptr = counters;
+    dq_cnt_ptr = counters + 1;
+  } else {
+    kv_ljf_ptr = use_kv_sched ? wl_base : nullptr;
+    q_ljf_ptr = use_q_ljf ? (wl_base + kv_wl_ints) : nullptr;
+    kv_cnt_ptr = reinterpret_cast<unsigned int*>(wl_base + kv_wl_ints + q_wl_ints);
+    dq_cnt_ptr = kv_cnt_ptr + 1;
+  }
   umma.launch.kv_ljf_order = kv_ljf_ptr;
   umma.launch.q_ljf_order = q_ljf_ptr;
   umma.launch.kv_counter = kv_cnt_ptr;
@@ -1381,23 +1704,31 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
     dprev_v->zero_();
   }
 
-  // Run fused RowBounds(+TileBounds) + BuildKeyRangeAndLjf on a cached HIGH-PRIORITY metadata
-  // stream so tiny metadata CTAs are scheduled immediately alongside DeltaVectorKernel, and
-  // reuse a dedicated cached dq_stream so DqPipeTileCounter hits its cache with zero churn.
   CachedBwdSync& bsync = BwdSyncRef();
-  bsync.Ensure(dev);
-  C10_CUDA_CHECK(cudaEventRecord(bsync.start, stream));
-  C10_CUDA_CHECK(cudaStreamWaitEvent(bsync.meta_stream, bsync.start, 0));
-  if (has_mask) {
-    LaunchRowBoundsMaskInto(mask_c, p.q_length, mask_c.size(1), chunk_size, strict,
-                            mask_lo_ptr, mask_hi_ptr, bsync.meta_stream, p.tile_bounds);
-  }
-  LaunchKeyRangeAndLjf(p, /*tile_bounds_ready=*/has_mask, kv_ljf_ptr, q_ljf_ptr,
-                       kv_cnt_ptr, dq_cnt_ptr, bsync.meta_stream);
-  C10_CUDA_CHECK(cudaEventRecord(bsync.meta_done, bsync.meta_stream));
+  if (visibility_plan != nullptr) {
+    // Immutable M1 plan: row bounds, tile64, key_tile_range, and both LJF worklists are already
+    // ready on the current stream and counters are pre-zeroed. Skip meta_stream completely.
+    bsync.EnsureFork(dev);
+    LaunchBackwardPhases(p, umma.launch, phases, stream, /*tables_ready_on_fork=*/true,
+                         bsync.dq_stream, /*meta_done_event=*/nullptr, /*skip_recheck=*/true);
+  } else {
+    // Run fused RowBounds(+TileBounds) + BuildKeyRangeAndLjf on a cached HIGH-PRIORITY metadata
+    // stream so tiny metadata CTAs are scheduled immediately alongside DeltaVectorKernel, and
+    // reuse a dedicated cached dq_stream so DqPipeTileCounter hits its cache with zero churn.
+    bsync.Ensure(dev);
+    C10_CUDA_CHECK(cudaEventRecord(bsync.start, stream));
+    C10_CUDA_CHECK(cudaStreamWaitEvent(bsync.meta_stream, bsync.start, 0));
+    if (has_mask) {
+      LaunchRowBoundsMaskInto(mask_c, p.q_length, mask_c.size(1), chunk_size, strict,
+                              mask_lo_ptr, mask_hi_ptr, bsync.meta_stream, p.tile_bounds);
+    }
+    LaunchKeyRangeAndLjf(p, /*tile_bounds_ready=*/has_mask, kv_ljf_ptr, q_ljf_ptr,
+                         kv_cnt_ptr, dq_cnt_ptr, bsync.meta_stream);
+    C10_CUDA_CHECK(cudaEventRecord(bsync.meta_done, bsync.meta_stream));
 
-  LaunchBackwardPhases(p, umma.launch, phases, stream, /*tables_ready_on_fork=*/true,
-                       bsync.dq_stream, bsync.meta_done, /*skip_recheck=*/true);
+    LaunchBackwardPhases(p, umma.launch, phases, stream, /*tables_ready_on_fork=*/true,
+                         bsync.dq_stream, bsync.meta_done, /*skip_recheck=*/true);
+  }
   if (phases.native.dkdv) g_last_backward.key_rows = umma::InSituLaunchedKeyRows();
   if (phases.needs_dq_accumulator()) {
     dq.copy_(dq_accum.mul_(p.scale));
@@ -1601,16 +1932,19 @@ void CheckRowBoundsMaskArgs(const at::Tensor& mask, int64_t q_length, int64_t to
               " keys per row; got total=", total);
 }
 
-void LaunchRowBoundsMaskInto(const at::Tensor& mask_c, int64_t q_length, int64_t total,
+void LaunchRowBoundsMaskInto(const at::Tensor& mask, int64_t q_length, int64_t total,
                              int64_t chunk_size, bool strict, int32_t* lo, int32_t* hi,
                              cudaStream_t stream, int32_t* tile_bounds_out, bool tile128) {
-  const int64_t B = mask_c.size(0);
+  const int64_t B = mask.size(0);
   if (B == 0) return;
+  const bool stride_ok = (mask.stride(1) == 1) && (B <= 1 || mask.stride(0) >= total);
+  at::Tensor mask_view = stride_ok ? mask : mask.contiguous();
+  const int64_t batch_stride = B > 1 ? mask_view.stride(0) : total;
   const int32_t clamped_chunk =
       static_cast<int32_t>(std::min<int64_t>(chunk_size, total + 1));
-  LaunchRowBoundsFromBos(reinterpret_cast<const unsigned char*>(mask_c.data_ptr<bool>()),
+  LaunchRowBoundsFromBos(reinterpret_cast<const unsigned char*>(mask_view.data_ptr<bool>()),
                          lo, hi, B, total, q_length, total - q_length, clamped_chunk, strict,
-                         /*reset=*/false, stream, tile_bounds_out, tile128);
+                         /*reset=*/false, stream, tile_bounds_out, tile128, batch_stride);
 }
 
 std::tuple<at::Tensor, at::Tensor> RowBoundsFromMask(const at::Tensor& mask, int64_t q_length,
@@ -1874,7 +2208,41 @@ at::Tensor SegmentIdsFromBos(const at::Tensor& bos_mask) {
 
 void DefineNativeFlashSCAOps(py::module& m) {
   using namespace flash_sca_native;
-  m.def("_flash_sca_native_available", &Available,
+  py::class_<InvocationWorkspace>(m, "InvocationWorkspace")
+      .def("reset_counters", &InvocationWorkspace::Reset)
+      .def_readonly("cursor", &InvocationWorkspace::cursor)
+      .def_readonly("device", &InvocationWorkspace::device);
+
+  py::class_<NativeVisibilityPlan>(m, "VisibilityPlan")
+      .def("refresh_", &RefreshVisibilityPlan, py::arg("bos_mask"))
+      .def("reset_counters", [](NativeVisibilityPlan& p) { p.workspace.Reset(); })
+      .def("debug_storage_copy", &NativeVisibilityPlan::DebugStorageCopy)
+      .def_property_readonly(
+          "workspace",
+          [](NativeVisibilityPlan& p) -> InvocationWorkspace& { return p.workspace; },
+          py::return_value_policy::reference_internal)
+      .def_readonly("generation", &NativeVisibilityPlan::generation)
+      .def_readonly("valid", &NativeVisibilityPlan::valid)
+      .def_property_readonly("storage_bytes", [](const NativeVisibilityPlan& p) {
+        return p.storage.numel() * p.storage.element_size();
+      })
+      .def_property_readonly("batch", [](const NativeVisibilityPlan& p) { return p.spec.B; })
+      .def_property_readonly("q_length", [](const NativeVisibilityPlan& p) { return p.spec.Nq; })
+      .def_property_readonly("k_length", [](const NativeVisibilityPlan& p) { return p.spec.Nk; })
+      .def_property_readonly("prev_length", [](const NativeVisibilityPlan& p) { return p.spec.P; })
+      .def_property_readonly("chunk_size", [](const NativeVisibilityPlan& p) { return p.spec.C; })
+      .def_property_readonly("query_heads", [](const NativeVisibilityPlan& p) { return p.spec.Hq; })
+      .def_property_readonly("kv_heads", [](const NativeVisibilityPlan& p) { return p.spec.Hkv; })
+      .def_property_readonly("strict", [](const NativeVisibilityPlan& p) { return p.spec.strict; })
+      .def_property_readonly("device", [](const NativeVisibilityPlan& p) { return p.spec.device; });
+
+  m.def("_flash_sca_prepare_visibility", &PrepareVisibilityPlan,
+        "Build an immutable per-microbatch FlashSCA VisibilityPlan (row bounds, tile64, tile128, "
+        "key_tile_range, fwd/kv/dq LJF worklists) plus a pre-zeroed 1024-slot counter workspace",
+        py::arg("bos_mask"), py::arg("q_length"), py::arg("k_length"), py::arg("prev_length"),
+        py::arg("chunk_size"), py::arg("query_heads"), py::arg("kv_heads"),
+        py::arg("strict") = false)
+      .def("_flash_sca_native_available", &Available,
         "Whether the native Blackwell FlashSCA kernels can run on q's device "
         "(compute capability 10.3)",
         py::arg("q"))
@@ -1991,7 +2359,8 @@ void DefineNativeFlashSCAOps(py::module& m) {
            py::arg("chunk_size"), py::arg("scale"), py::arg("q_segment_idx"),
            py::arg("k_segment_idx"), py::arg("segment_exact"), py::arg("row_lo"),
            py::arg("row_hi"), py::arg("strict_past"), py::arg("subtract_before_scale"),
-           py::arg("output_state"), py::arg("bos_mask") = py::none())
+           py::arg("output_state"), py::arg("bos_mask") = py::none(),
+           py::arg("visibility_plan") = py::none(), py::arg("workspace") = py::none())
       .def("_flash_sca_native_fwd_mask", &ForwardMask,
            "The BOS-mask level-0 training route of _flash_sca_native_fwd, with the mask as the "
            "whole metadata boundary: identical to _flash_sca_native_fwd(q, k, v, prev_k, prev_v, "
@@ -2049,7 +2418,8 @@ void DefineNativeFlashSCAOps(py::module& m) {
            py::arg("scale"), py::arg("q_segment_idx"), py::arg("k_segment_idx"),
            py::arg("segment_exact"), py::arg("row_lo"), py::arg("row_hi"),
            py::arg("strict_past"), py::arg("deterministic"), py::arg("fp32_kv_grads") = false,
-           py::arg("bos_mask") = py::none());
+           py::arg("bos_mask") = py::none(), py::arg("visibility_plan") = py::none(),
+           py::arg("workspace") = py::none(), py::arg("delta") = py::none());
 }
 
 }  // namespace ops

@@ -2363,6 +2363,30 @@ def _prepare_store_and_execute_inference_bos_plan(
     )
 
 
+def prepare_visibility(
+    bos_mask: Tensor,
+    q_length: int,
+    k_length: int,
+    prev_length: int,
+    chunk_size: int,
+    query_heads: int,
+    kv_heads: int,
+    *,
+    strict: bool = False,
+):
+    """Build an immutable per-microbatch native Blackwell FlashSCA VisibilityPlan."""
+    return _sca_native.prepare_visibility(
+        bos_mask,
+        q_length,
+        k_length,
+        prev_length,
+        chunk_size,
+        query_heads,
+        kv_heads,
+        strict=strict,
+    )
+
+
 @route_traced("flash_sca", "forward")
 def flash_sca(
     q: Tensor,
@@ -2382,6 +2406,8 @@ def flash_sca(
     deterministic: bool = False,
     attn_method: str = "default",
     high_precision_level: int = 0,
+    visibility_plan: Optional[object] = None,
+    workspace: Optional[object] = None,
 ) -> Tensor:
     """Run FlashSCA with dense, segment-index, or BOS metadata.
 
@@ -2403,6 +2429,8 @@ def flash_sca(
         record_route("nonpositive_scale")
         return _dispatch_nonpositive_scale(flash_sca, locals())
     if high_precision_level:
+        if visibility_plan is not None or workspace is not None:
+            raise ValueError("flash_sca visibility_plan/workspace is only supported at high_precision_level=0")
         from ._precision_backend import apply as precision_apply
         record_route("high_precision")
         return precision_apply(q, k, v, visibility=2, chunk_size=chunk_size, prev_k=prev_k, prev_v=prev_v, reset_chunk_pos_per_seq=reset_chunk_pos_per_seq, attn_method=attn_method,
@@ -2416,7 +2444,10 @@ def flash_sca(
             k_segment_idx, segment_idx=segment_idx, bos_mask=bos_mask,
             reset_chunk_pos_per_seq=reset_chunk_pos_per_seq,
             attn_method=attn_method, deterministic=deterministic,
+            visibility_plan=visibility_plan, workspace=workspace,
         )
+    if visibility_plan is not None or workspace is not None:
+        raise ValueError("flash_sca visibility_plan/workspace requires the native Blackwell route")
     if _needs_matched_reset(q, q_segment_idx, k_segment_idx,
                             reset_chunk_pos_per_seq, segment_idx, bos_mask):
         record_route("matched_reset")
@@ -2463,6 +2494,8 @@ def flash_sca_fwd(
     reset_chunk_pos_per_seq: bool = False,
     attn_method: str = "default",
     high_precision_level: int = 0,
+    visibility_plan: Optional[object] = None,
+    workspace: Optional[object] = None,
 ) -> Tuple[Tensor, Tensor]:
     """Return ``(y, lse)``.
 
@@ -2473,7 +2506,7 @@ def flash_sca_fwd(
     # A repeat of a call whose metadata already took the native BOS-mask route goes straight to
     # the extension, which builds and checks the call's key (everything the checks below read)
     # in the same crossing; the route records are the full path's (_sca_native.mask_forward_fast).
-    if bos_mask is not None:
+    if bos_mask is not None and visibility_plan is None and workspace is None:
         fast = _sca_native.mask_forward_fast(
             q, k, v, chunk_size, scale, prev_k, prev_v, q_segment_idx, k_segment_idx,
             segment_idx, bos_mask, backend, reset_chunk_pos_per_seq, attn_method,
@@ -2494,8 +2527,11 @@ def flash_sca_fwd(
             k_segment_idx, segment_idx=segment_idx, bos_mask=bos_mask,
             reset_chunk_pos_per_seq=reset_chunk_pos_per_seq,
             attn_method=attn_method, high_precision_level=high_precision_level,
-            fast_backend=backend if bos_mask is not None else None,
+            fast_backend=backend if (bos_mask is not None and visibility_plan is None and workspace is None) else None,
+            visibility_plan=visibility_plan, workspace=workspace,
         )
+    if visibility_plan is not None or workspace is not None:
+        raise ValueError("flash_sca_fwd visibility_plan/workspace requires the native Blackwell route")
     if _needs_matched_reset(q, q_segment_idx, k_segment_idx,
                             reset_chunk_pos_per_seq, segment_idx, bos_mask):
         record_route("matched_reset")
@@ -2648,11 +2684,18 @@ def flash_sca_fwd(
     reset_chunk_pos_per_seq: bool = False,
     attn_method: str = "default",
     high_precision_level: int = 0,
+    visibility_plan: Optional[object] = None,
+    workspace: Optional[object] = None,
 ) -> Tuple[Tensor, Tensor]:
     # With route tracing off, a BOS-mask call tries the extension's repeat-call key in this frame:
     # a hit returns the extension's (y, lse) with no other Python frame; a miss, or tracing on,
     # runs the routed entry point, which records the route and takes the same key or the full path.
-    if bos_mask is not None and not _native_dispatch._TRACE_ENABLED:
+    if (
+        bos_mask is not None
+        and visibility_plan is None
+        and workspace is None
+        and not _native_dispatch._TRACE_ENABLED
+    ):
         ops = _sca_native._FAST_OPS
         if ops is not None:
             fast = ops._flash_sca_native_fwd_fast(
@@ -2665,7 +2708,8 @@ def flash_sca_fwd(
         q, k, v, chunk_size, scale, prev_k, prev_v, q_segment_idx, k_segment_idx,
         segment_idx=segment_idx, bos_mask=bos_mask, backend=backend,
         reset_chunk_pos_per_seq=reset_chunk_pos_per_seq, attn_method=attn_method,
-        high_precision_level=high_precision_level)
+        high_precision_level=high_precision_level,
+        visibility_plan=visibility_plan, workspace=workspace)
 
 
 flash_sca_fwd.__doc__ = _flash_sca_fwd_routed.__doc__
@@ -2693,6 +2737,9 @@ def flash_sca_bwd(
     deterministic: bool = False,
     high_precision_level: int = 0,
     attn_method: str = "default",
+    visibility_plan: Optional[object] = None,
+    workspace: Optional[object] = None,
+    delta: Optional[Tensor] = None,
 ) -> Tuple[Tensor, Tensor, Tensor, Optional[Tensor], Optional[Tensor]]:
     """Run FlashSCA BWD with dense, segment, or BOS metadata.
 
@@ -2705,6 +2752,8 @@ def flash_sca_bwd(
     validate_sm90_dimensions(q, v, backend, api_name="flash_sca_bwd")
     validate_attention_output(y, q)
     if high_precision_level:
+        if visibility_plan is not None or workspace is not None or delta is not None:
+            raise ValueError("flash_sca_bwd visibility_plan/workspace/delta is only supported at high_precision_level=0")
         _check_attn_method_supported(attn_method)
         validate_attention_saved_state(y, lse, q, v)
         from ._precision_backend import backward as precision_backward
@@ -2725,7 +2774,10 @@ def flash_sca_bwd(
             q_segment_idx, k_segment_idx, segment_idx=segment_idx,
             bos_mask=bos_mask, reset_chunk_pos_per_seq=reset_chunk_pos_per_seq,
             attn_method=attn_method, deterministic=deterministic,
+            visibility_plan=visibility_plan, workspace=workspace, delta=delta,
         )
+    if visibility_plan is not None or workspace is not None or delta is not None:
+        raise ValueError("flash_sca_bwd visibility_plan/workspace/delta requires the native Blackwell route")
     if _needs_matched_reset(q, q_segment_idx, k_segment_idx,
                             reset_chunk_pos_per_seq, segment_idx, bos_mask):
         record_route("matched_reset")
