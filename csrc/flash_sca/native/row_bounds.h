@@ -119,7 +119,7 @@ void LaunchRowBoundsFromBos(const unsigned char* bos, int32_t* lo, int32_t* hi,
                             int64_t batch, int64_t total, int64_t q_length, int64_t shift,
                             int32_t chunk_size, bool strict_past, bool reset,
                             cudaStream_t stream, int32_t* tile_bounds_out = nullptr,
-                            bool tile128 = false);
+                            bool tile128 = false, int64_t bos_batch_stride = -1);
 
 void LaunchSegmentIdsFromBos(const unsigned char* bos, int64_t* ids, int64_t batch,
                              int64_t total, cudaStream_t stream);

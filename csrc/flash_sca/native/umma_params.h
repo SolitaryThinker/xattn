@@ -52,6 +52,9 @@ struct UmmaInputMaps {
   // Optional forward persistent-LJF scheduling metadata (populated on forward kPipe calls).
   const int32_t* fwd_ljf_order = nullptr;
   unsigned int* fwd_counter = nullptr;
+  // Immutable M1 visibility plan's 128-row tile bounds (bound only for the pipe launch copy so
+  // Params::tile_bounds remains 64-row tile bounds on any refusal/generic fallback).
+  int32_t* planned_tile128 = nullptr;
   bool tile128_bounds_ready = false;
 };
 

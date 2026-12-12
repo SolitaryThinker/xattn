@@ -23,6 +23,7 @@
 namespace xattn::ops::flash_sca_native {
 
 enum class Element : int32_t { kHalf, kBFloat16 };
+enum class DeltaSource : uint8_t { kCompute, kPrecomputed };
 
 struct Operand {
   const void* ptr = nullptr;
@@ -129,7 +130,8 @@ struct Params {
   const void* saved = nullptr;
   bool saved_fp32 = false;
   const float* lse_in = nullptr;
-  float* delta = nullptr;  // [B,Hq,Nq] scratch
+  float* delta = nullptr;  // [B,Hq,Nq] scratch or precomputed plane
+  DeltaSource delta_source = DeltaSource::kCompute;
   // When set (determinism not requested), the dK/dV kernels also reduce the
   // unscaled dQ into this zero-initialized FP32 [B,Nq,Hq,D] buffer with
   // unordered atomics and no dQ kernel runs; otherwise the row-owned dQ

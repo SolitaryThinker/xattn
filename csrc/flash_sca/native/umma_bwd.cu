@@ -312,6 +312,7 @@ bool SameBackwardCall(const Params& a, const Params& b) {
   XATTN_SCA_SAME(saved_fp32)
   XATTN_SCA_SAME(lse_in)
   XATTN_SCA_SAME(delta)
+  XATTN_SCA_SAME(delta_source)
   XATTN_SCA_SAME(dq)
   XATTN_SCA_SAME(dk)
   XATTN_SCA_SAME(dv)
@@ -373,7 +374,8 @@ void SelectWriters(BackwardPhases* phases) {
   selected.dkdv = available.dkdv;
   selected.dkdv_writes_whole_plane = selected.dkdv && available.dkdv_writes_whole_plane;
   phases->plan = umma::MakeBackwardPlan(umma::BackwardFamily::kFusedKey, true);
-  phases->generic_stages = kStageDelta;
+  phases->generic_stages =
+      phases->delta_source == DeltaSource::kPrecomputed ? 0u : static_cast<unsigned>(kStageDelta);
   if (!selected.dq && !selected.dkdv_atomic_dq) phases->generic_stages |= kStageDq;
   if (!selected.dkdv && !selected.dkdv_atomic_dq) phases->generic_stages |= kStageDkdv;
   phases->zero_prev = false;
@@ -500,6 +502,7 @@ bool PlanBackwardPhases(const Params& params, const umma::UmmaLaunchParams& nati
     return Fail(reason, "PlanBackwardPhases: select writers before binding an accumulator");
   BackwardPhases phases{};
   phases.arm = arm;
+  phases.delta_source = params.delta_source;
   phases.deterministic = deterministic;
   phases.available = QueryNativeSupport(native, &phases);
   SelectWriters(&phases);
@@ -514,6 +517,14 @@ bool CheckBackwardPhases(const Params& params, const umma::UmmaLaunchParams& nat
     return Fail(reason, "CheckBackwardPhases: unknown element");
   if (phases.arm != BackwardArm::kOff && phases.arm != BackwardArm::kSplit)
     return Fail(reason, "CheckBackwardPhases: unknown arm");
+  if (phases.delta_source != params.delta_source)
+    return Fail(reason, "CheckBackwardPhases: delta source differs from prepared call");
+  if (phases.delta_source != DeltaSource::kCompute &&
+      phases.delta_source != DeltaSource::kPrecomputed)
+    return Fail(reason, "CheckBackwardPhases: unknown delta source");
+  if (phases.delta_source == DeltaSource::kPrecomputed &&
+      (params.delta == nullptr || (reinterpret_cast<uintptr_t>(params.delta) & 15u) != 0))
+    return Fail(reason, "CheckBackwardPhases: invalid precomputed delta plane");
   if (!SameBackwardCall(params, native.params))
     return Fail(reason, "CheckBackwardPhases: stale prepared operands or state");
   if (native.params.dq_accum != nullptr && native.params.dq_accum != params.dq_accum)
@@ -580,7 +591,12 @@ void LaunchBackwardPhases(const Params& params, const umma::UmmaLaunchParams& na
   if (legtime) LegBoundary(kLegStart, stream);
   umma::UmmaLaunchParams call = native;
   call.params = params;
-  if (tables_ready_on_fork) {
+  if (phases.delta_source == DeltaSource::kPrecomputed) {
+    if (!tables_ready_on_fork && params.tile_bounds != nullptr) {
+      LaunchTileBoundsAndKeyRange(params, stream);
+    }
+    RecordPhase(Phase::kDelta, Body::kNone, Body::kNone, State::kSkipped);
+  } else if (tables_ready_on_fork) {
     LaunchDeltaOnly(params, stream);
     RecordPhase(Phase::kDelta, Body::kScalar, Body::kScalar, State::kRan);
   } else {

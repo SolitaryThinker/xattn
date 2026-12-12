@@ -8,6 +8,7 @@ from .sliding_chunk_attention import (
     flash_sca_bwd,
     flash_sca_fwd,
     flash_sca_sm90_available,
+    prepare_visibility,
 )
 from .sliding_window_attention import (
     flash_swa,
@@ -31,6 +32,7 @@ __all__ = [
     "flash_sca_bwd",
     "flash_sca_fwd",
     "flash_sca_sm90_available",
+    "prepare_visibility",
     "flash_swa",
     "flash_swa_bwd",
     "flash_swa_fwd",

@@ -512,7 +512,7 @@ __global__ void BuildKeyRangeAndLjfKernel(const Params p, bool tile_bounds_ready
                                           unsigned int* kv_counter, unsigned int* dq_counter,
                                           int kv_n, int kv_P, int q_n, int q_P) {
   (void)kv_P;
-  extern __shared__ uint32_t sm_raw[];
+  extern __shared__ __align__(8) uint32_t sm_raw[];
   __shared__ uint16_t sm_w[kKvSchedMaxPairs];
   __shared__ uint8_t sm_bkt[kKvSchedMaxPairs];
   __shared__ uint16_t sm_pos[kKvSchedMaxPairs];
@@ -697,8 +697,8 @@ __global__ void BuildKeyRangeAndLjfKernel(const Params p, bool tile_bounds_ready
             atomicAdd(&sm_bsum[b], wc);
             if (wc >= 1 && wc <= 2) atomicAdd(&sm_tiny_pairs, 1);
           }
-          __syncthreads();
         }
+        __syncthreads();
       }
       if (do_kv) {
         EmitKvBucketSchedule(p, sm_w, sm_bmax, sm_bsum, sm_tiny_pairs, sm_bkt, sm_pos, sm_cnt,
@@ -869,10 +869,18 @@ void LaunchKeyRangeAndLjf(const Params& p, bool tile_bounds_ready, int32_t* kv_l
         kv_n, 0, q_n, q_P);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   } else {
-    if (!tile_bounds_ready || p.key_tile_range != nullptr) {
+    if (tile_bounds_ready) {
+      if (p.key_tile_range != nullptr) {
+        Params copy = p;
+        LaunchKeyTileRange(copy, stream);
+      }
+    } else {
       LaunchTileBoundsAndKeyRange(p, stream);
     }
-    LaunchBuildLjfWorklists(p, kv_ljf_out, q_ljf_out, kv_counter, dq_counter, stream);
+    if (kv_ljf_out != nullptr || q_ljf_out != nullptr || kv_counter != nullptr ||
+        dq_counter != nullptr) {
+      LaunchBuildLjfWorklists(p, kv_ljf_out, q_ljf_out, kv_counter, dq_counter, stream);
+    }
   }
 }
 

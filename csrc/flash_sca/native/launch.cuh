@@ -34,6 +34,9 @@ void ForwardCase(const Params& p, cudaStream_t stream) {
       lp.params = p;
       lp.params.umma_maps = nullptr;  // host-only field, never a kernel input
       lp.maps = *static_cast<const umma::UmmaInputMaps*>(p.umma_maps);
+      if (lp.maps.planned_tile128 != nullptr) {
+        lp.params.tile_bounds = lp.maps.planned_tile128;
+      }
       if (umma::LaunchUmmaForward<E, kD, kDv>(lp, stream)) {
         RecordPhase(Phase::kForward, Body::kUmma, Body::kUmma, State::kRan);
         return;

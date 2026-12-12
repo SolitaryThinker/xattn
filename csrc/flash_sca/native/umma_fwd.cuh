@@ -720,8 +720,11 @@ bool LaunchUmmaForward(const UmmaLaunchParams& params, cudaStream_t stream) {
     if (pipe == 2) {
       // A refusal before the launch (nothing enqueued) falls back to the generic body, which
       // walks key tiles through Params::tile_bounds. host.cc allocates that table for every
-      // call but fills it only for the bodies that read it, so fill it here for the fallback.
-      LaunchTileBounds(params.params, stream);
+      // call but fills it only for the bodies that read it, so fill it here for the fallback
+      // (unless an immutable M1 plan already supplied tile64 on caller's Params::tile_bounds).
+      if (params.maps.planned_tile128 == nullptr) {
+        LaunchTileBounds(params.params, stream);
+      }
       return false;
     }
   }
