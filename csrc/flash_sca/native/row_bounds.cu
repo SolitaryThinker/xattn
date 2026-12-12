@@ -39,7 +39,8 @@ __global__ void RowBoundsKernel(const unsigned char* __restrict__ bos,
                                 int32_t* __restrict__ lo_out, int32_t* __restrict__ hi_out,
                                 int32_t* __restrict__ tile_bounds_out,
                                 int64_t total, int64_t q_length, int64_t shift,
-                                int32_t chunk, int strict, int reset) {
+                                int32_t chunk, int strict, int reset,
+                                int64_t bos_batch_stride) {
   __shared__ int s_wlast[kWarps];   // last BOS in this CTA's warp, -1 if none
   __shared__ int s_start;           // last BOS before the tile, -1 if none
   __shared__ int4 s_wtile[(kTileMode != 0) ? kWarps : 1];
@@ -55,7 +56,7 @@ __global__ void RowBoundsKernel(const unsigned char* __restrict__ bos,
   if (tid == 0) s_start = -1;
   __syncthreads();
 
-  const unsigned char* row = bos + b * total;
+  const unsigned char* row = bos + b * bos_batch_stride;
 
   const int64_t from = reset != 0 ? 0 : ChunkBase(k0, chunk, pow2_chunk);
   if (from < k0) {
@@ -113,8 +114,7 @@ __global__ void RowBoundsKernel(const unsigned char* __restrict__ bos,
         mine = __reduce_max_sync(0xffffffffu, mine);
         if (mine >= 0 && lane == 0) atomicMax(&s_start, mine);
         if (g_end - kRowsPerBlock >= g_lo) {
-          __syncthreads();
-          if (s_start >= 0) break;
+          if (__syncthreads_or(mine >= 0)) break;
         }
       }
     } else {
@@ -132,8 +132,7 @@ __global__ void RowBoundsKernel(const unsigned char* __restrict__ bos,
         mine = __reduce_max_sync(0xffffffffu, mine);
         if (mine >= 0 && lane == 0) atomicMax(&s_start, mine);
         if (p_end - 4 * kRowsPerBlock > from) {
-          __syncthreads();
-          if (s_start >= 0) break;
+          if (__syncthreads_or(mine >= 0)) break;
         }
       }
     }
@@ -279,23 +278,24 @@ __global__ void SegmentIdsFromBosKernel(const unsigned char* __restrict__ bos,
 void LaunchRowBoundsFromBos(const unsigned char* bos, int32_t* lo, int32_t* hi, int64_t batch,
                             int64_t total, int64_t q_length, int64_t shift, int32_t chunk_size,
                             bool strict_past, bool reset, cudaStream_t stream,
-                            int32_t* tile_bounds_out, bool tile128) {
+                            int32_t* tile_bounds_out, bool tile128, int64_t bos_batch_stride) {
+  const int64_t row_stride = bos_batch_stride >= 0 ? bos_batch_stride : total;
   const dim3 grid(static_cast<unsigned>((q_length + kRowsPerBlock - 1) / kRowsPerBlock),
                   static_cast<unsigned>(batch));
   if (tile_bounds_out != nullptr) {
     if (tile128) {
       RowBoundsKernel<2><<<grid, kRowsPerBlock, 0, stream>>>(
           bos, lo, hi, tile_bounds_out, total, q_length, shift, chunk_size,
-          strict_past ? 1 : 0, reset ? 1 : 0);
+          strict_past ? 1 : 0, reset ? 1 : 0, row_stride);
     } else {
       RowBoundsKernel<1><<<grid, kRowsPerBlock, 0, stream>>>(
           bos, lo, hi, tile_bounds_out, total, q_length, shift, chunk_size,
-          strict_past ? 1 : 0, reset ? 1 : 0);
+          strict_past ? 1 : 0, reset ? 1 : 0, row_stride);
     }
   } else {
     RowBoundsKernel<0><<<grid, kRowsPerBlock, 0, stream>>>(
         bos, lo, hi, nullptr, total, q_length, shift, chunk_size,
-        strict_past ? 1 : 0, reset ? 1 : 0);
+        strict_past ? 1 : 0, reset ? 1 : 0, row_stride);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

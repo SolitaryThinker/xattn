@@ -34,6 +34,7 @@ struct BackwardPhases {
   LeafEligibility dq_eligibility = LeafEligibility::kNotCompiled;
   LeafEligibility key_eligibility = LeafEligibility::kNotCompiled;
   BackwardArm arm = BackwardArm::kOff;
+  DeltaSource delta_source = DeltaSource::kCompute;
   bool deterministic = false;
   unsigned generic_stages = kBackwardAllStages;
   // Current mounted leaves write every owned row, including exact dead zeros.
