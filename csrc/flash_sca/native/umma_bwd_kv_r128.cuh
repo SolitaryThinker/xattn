@@ -769,6 +769,40 @@ inline bool KvR128PersistEnabled() {
   return XATTN_KV_R128_PERSIST != 0 && on;
 }
 
+// Persistent R128 implementation selection.
+// 0 = original persistent kernel.
+// 1 = pack-owned epilogue and StreamPlan.
+// 2 = pack-owned epilogue, StreamPlan and early-half publication.
+//
+// The non-template inline function shares one environment snapshot
+// across the BF16 and FP16 launch specializations.
+inline int KvR128PersistV2Mode() {
+  static const int mode = []() -> int {
+    const char* const v = std::getenv("XATTN_SCA_BWD_KV_V2");
+
+    if (v == nullptr || v[0] == '\0') {
+      return 2;
+    }
+
+    if (v[1] != '\0') {
+      return 2;
+    }
+
+    switch (v[0]) {
+      case '0':
+        return 0;
+      case '1':
+        return 1;
+      case '2':
+        return 2;
+      default:
+        return 2;
+    }
+  }();
+
+  return mode;
+}
+
 // The companion launch in 128-query rounds: KvPipe's companion preflight, then this plan's SMEM.
 template <typename E>
 bool LaunchUmmaBackwardKvR128CompanionT(const UmmaLaunchParams& lp, const KvCompanion& comp,
@@ -814,66 +848,139 @@ bool LaunchUmmaBackwardKvR128CompanionT(const UmmaLaunchParams& lp, const KvComp
 template <typename E>
 bool LaunchUmmaBackwardKvR128PlainT(const UmmaLaunchParams& lp, cudaStream_t stream) {
   using Pl = kvr128::Plan;
+  using Sp = kvr128::StreamPlan;
+
+  static_assert(Pl::kSmemBytes == 204800);
+  static_assert(Sp::kSmemBytes == 231424);
+  static_assert(Sp::kSmemBytes <= 232448);
+  static_assert(Pl::kSmemBytes <= Sp::kSmemBytes);
+
   const Params& p = lp.params;
-  static int cached_dev = -1;
-  static int cached_smem_cap = 0;
+
+  // CUDA's current device belongs to the calling host thread.
+  // Cache device-dependent properties on the same basis.
+  static thread_local int cached_dev = -1;
+  static thread_local int cached_smem_cap = 0;
+  static thread_local int cached_sms = 0;
+
   int device = 0;
   cudaError_t q = cudaGetDevice(&device);
-  if (q != cudaSuccess) dkdv_detail::RaiseCuda("flash_sca native bwd kv r128: cudaGetDevice", q);
+
+  if (q != cudaSuccess) {
+    dkdv_detail::RaiseCuda("flash_sca native bwd kv r128: cudaGetDevice", q);
+  }
+
   if (device != cached_dev) {
-    q = cudaDeviceGetAttribute(&cached_smem_cap, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
-    if (q != cudaSuccess) dkdv_detail::RaiseCuda("flash_sca native bwd kv r128: shared memory", q);
+    int smem_cap = 0;
+
+    q = cudaDeviceGetAttribute(&smem_cap, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+
+    if (q != cudaSuccess) {
+      dkdv_detail::RaiseCuda("flash_sca native bwd kv r128: shared memory", q);
+    }
+
+    cached_smem_cap = smem_cap;
+    cached_sms = 0;
     cached_dev = device;
   }
-  if (static_cast<int>(Pl::kSmemBytes) > cached_smem_cap) return false;
-  const auto kernel = kvr128::BackwardKvR128Kernel<E, false>;
-  const cudaError_t attr =
-      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Pl::kSmemBytes);
-  if (attr != cudaSuccess) {
-    dkdv_detail::RaiseCuda("flash_sca native bwd kv r128: cudaFuncSetAttribute", attr);
+
+  if (Pl::kSmemBytes > cached_smem_cap) {
+    return false;
   }
+
   const int64_t nkt = (p.total_length + kvpipe::kKeyRows - 1) / kvpipe::kKeyRows;
-  if (nkt == 0) return true;  // no work (see LaunchUmmaBackwardDkdv)
+
   const int64_t total_tiles64 = nkt * p.kv_heads * p.batch;
-  // H12: persistent CTAs claim tiles of kv_ljf_order from lp.kv_counter (zeroed by the worklist
-  // builder every call); grid <= SMs at 1 CTA/SM, and no CTA waits on another.
-  if (lp.kv_ljf_order != nullptr && lp.kv_counter != nullptr && KvR128PersistEnabled()) {
-    static int cached_sms_dev = -1;
-    static int cached_sms = 0;
-    if (device != cached_sms_dev) {
-      q = cudaDeviceGetAttribute(&cached_sms, cudaDevAttrMultiProcessorCount, device);
-      if (q != cudaSuccess) dkdv_detail::RaiseCuda("flash_sca native bwd kv r128: SM count", q);
-      cached_sms_dev = device;
-    }
-    const auto pkernel = kvr128::BackwardKvR128PersistKernel<E>;
-    const cudaError_t pattr = cudaFuncSetAttribute(
-        pkernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Pl::kSmemBytes);
-    if (pattr != cudaSuccess) {
-      dkdv_detail::RaiseCuda("flash_sca native bwd kv r128: cudaFuncSetAttribute", pattr);
-    }
-    const int64_t g = total_tiles64 < cached_sms ? total_tiles64 : cached_sms;
-    KvPipeLaunch launch{};
-    launch.lp = lp;
-    pkernel<<<static_cast<unsigned>(g), kvr128::kThreads, Pl::kSmemBytes, stream>>>(launch);
-    const cudaError_t launched = cudaGetLastError();
-    if (launched != cudaSuccess) {
-      dkdv_detail::RaiseCuda("flash_sca native bwd kv r128: persistent launch", launched);
-    }
-    kvpipe::KvPipeLaunchCount().fetch_add(1, std::memory_order_relaxed);
+
+  if (total_tiles64 == 0) {
     return true;
   }
-  const dim3 grid = (lp.kv_ljf_order != nullptr)
-                        ? dim3(static_cast<unsigned>(total_tiles64))
-                        : dim3(static_cast<unsigned>(nkt), static_cast<unsigned>(p.kv_heads),
-                               static_cast<unsigned>(p.batch));
+
+  const bool persistent =
+      lp.kv_ljf_order != nullptr && lp.kv_counter != nullptr && KvR128PersistEnabled();
+
   KvPipeLaunch launch{};
   launch.lp = lp;
-  kernel<<<grid, kvr128::kThreads, Pl::kSmemBytes, stream>>>(launch);
-  const cudaError_t launched = cudaGetLastError();
-  if (launched != cudaSuccess) {
-    dkdv_detail::RaiseCuda("flash_sca native bwd kv r128: kernel launch", launched);
+
+  // Configure precisely the specialization selected for this launch.
+  const auto set_smem = [](auto kernel, int bytes) {
+    const cudaError_t attr =
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+
+    if (attr != cudaSuccess) {
+      dkdv_detail::RaiseCuda("flash_sca native bwd kv r128: cudaFuncSetAttribute", attr);
+    }
+  };
+
+  if (persistent) {
+    if (cached_sms == 0) {
+      int sms = 0;
+
+      q = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
+
+      if (q != cudaSuccess) {
+        dkdv_detail::RaiseCuda("flash_sca native bwd kv r128: SM count", q);
+      }
+
+      cached_sms = sms;
+    }
+
+    const int64_t g = total_tiles64 < cached_sms ? total_tiles64 : cached_sms;
+
+    const unsigned grid = static_cast<unsigned>(g);
+
+    const int v2_mode = KvR128PersistV2Mode();
+
+    const bool use_v2 = v2_mode > 0 && Sp::kSmemBytes <= cached_smem_cap;
+
+    if (use_v2) {
+      if (v2_mode == 2) {
+        const auto pkernel = kvr128::BackwardKvR128PersistV2Kernel<E, true>;
+
+        set_smem(pkernel, Sp::kSmemBytes);
+
+        pkernel<<<grid, kvr128::kThreads, Sp::kSmemBytes, stream>>>(launch);
+
+      } else {
+        const auto pkernel = kvr128::BackwardKvR128PersistV2Kernel<E, false>;
+
+        set_smem(pkernel, Sp::kSmemBytes);
+
+        pkernel<<<grid, kvr128::kThreads, Sp::kSmemBytes, stream>>>(launch);
+      }
+
+    } else {
+      // Original persistent control and the capacity fallback.
+      const auto pkernel = kvr128::BackwardKvR128PersistKernel<E>;
+
+      set_smem(pkernel, Pl::kSmemBytes);
+
+      pkernel<<<grid, kvr128::kThreads, Pl::kSmemBytes, stream>>>(launch);
+    }
+
+  } else {
+    const auto kernel = kvr128::BackwardKvR128Kernel<E, false>;
+
+    set_smem(kernel, Pl::kSmemBytes);
+
+    const dim3 grid = lp.kv_ljf_order != nullptr
+                          ? dim3(static_cast<unsigned>(total_tiles64))
+                          : dim3(static_cast<unsigned>(nkt), static_cast<unsigned>(p.kv_heads),
+                                 static_cast<unsigned>(p.batch));
+
+    kernel<<<grid, kvr128::kThreads, Pl::kSmemBytes, stream>>>(launch);
   }
+
+  const cudaError_t launched = cudaGetLastError();
+
+  if (launched != cudaSuccess) {
+    dkdv_detail::RaiseCuda(persistent ? "flash_sca native bwd kv r128: persistent launch"
+                                      : "flash_sca native bwd kv r128: kernel launch",
+                           launched);
+  }
+
   kvpipe::KvPipeLaunchCount().fetch_add(1, std::memory_order_relaxed);
+
   return true;
 }
 

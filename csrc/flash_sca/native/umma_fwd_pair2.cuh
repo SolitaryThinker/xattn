@@ -23,6 +23,9 @@
 // Determinism: each (b, qt, hq) output tile has one writer; the k-order of every MMA is fixed.
 #pragma once
 
+#include <atomic>
+#include <cstdlib>
+
 #include "flash_sca/native/umma_fwd_pipe.cuh"
 
 namespace xattn::ops::flash_sca_native {
@@ -197,10 +200,98 @@ __device__ __forceinline__ const CUtensorMap* KHalfMap(const UmmaLaunchParams& l
   return &lp.maps.prev_k_half;
 }
 
-template <class E>
+// Load 64 FP32 scores and reduce across the 64 columns owned by each lane.
+// Keep the load and its completion wait in the same inline assembly block.
+__device__ __forceinline__ void Ld64Max(uint32_t addr, float (&v)[64], float& raw_max) {
+#if XATTN_UMMA_DEVICE_ASM
+  asm volatile(
+      "tcgen05.ld.red.sync.aligned.32x32b.x64.max.f32 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+      "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+      "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+      "%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63}, "
+      "%64, [%65];\n\t"
+      "tcgen05.wait::ld.sync.aligned;"
+      : "=f"(v[0]),  "=f"(v[1]),  "=f"(v[2]),  "=f"(v[3]),
+        "=f"(v[4]),  "=f"(v[5]),  "=f"(v[6]),  "=f"(v[7]),
+        "=f"(v[8]),  "=f"(v[9]),  "=f"(v[10]), "=f"(v[11]),
+        "=f"(v[12]), "=f"(v[13]), "=f"(v[14]), "=f"(v[15]),
+        "=f"(v[16]), "=f"(v[17]), "=f"(v[18]), "=f"(v[19]),
+        "=f"(v[20]), "=f"(v[21]), "=f"(v[22]), "=f"(v[23]),
+        "=f"(v[24]), "=f"(v[25]), "=f"(v[26]), "=f"(v[27]),
+        "=f"(v[28]), "=f"(v[29]), "=f"(v[30]), "=f"(v[31]),
+        "=f"(v[32]), "=f"(v[33]), "=f"(v[34]), "=f"(v[35]),
+        "=f"(v[36]), "=f"(v[37]), "=f"(v[38]), "=f"(v[39]),
+        "=f"(v[40]), "=f"(v[41]), "=f"(v[42]), "=f"(v[43]),
+        "=f"(v[44]), "=f"(v[45]), "=f"(v[46]), "=f"(v[47]),
+        "=f"(v[48]), "=f"(v[49]), "=f"(v[50]), "=f"(v[51]),
+        "=f"(v[52]), "=f"(v[53]), "=f"(v[54]), "=f"(v[55]),
+        "=f"(v[56]), "=f"(v[57]), "=f"(v[58]), "=f"(v[59]),
+        "=f"(v[60]), "=f"(v[61]), "=f"(v[62]), "=f"(v[63]),
+        "=f"(raw_max)
+      : "r"(addr)
+      : "memory");
+#else
+  (void)addr;
+#pragma unroll
+  for (int x = 0; x < 64; ++x) v[x] = 0.f;
+  raw_max = 0.f;
+#endif
+}
+
+// Load two adjacent 32-column halves and return their independent maxima.
+// Both loads precede one completion wait. Compute the high address before
+// either load so the input address is consumed before any output is written.
+__device__ __forceinline__ void Ld32Max(uint32_t addr, float (&v)[64], float& raw_max0,
+                                        float& raw_max1) {
+#if XATTN_UMMA_DEVICE_ASM
+  asm volatile(
+      "{\n\t"
+      ".reg .b32 taddr_hi;\n\t"
+      "add.u32 taddr_hi, %66, 32;\n\t"
+      "tcgen05.ld.red.sync.aligned.32x32b.x32.max.f32 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+      "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, "
+      "%64, [%66];\n\t"
+      "tcgen05.ld.red.sync.aligned.32x32b.x32.max.f32 "
+      "{%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+      "%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63}, "
+      "%65, [taddr_hi];\n\t"
+      "tcgen05.wait::ld.sync.aligned;\n\t"
+      "}"
+      : "=f"(v[0]),  "=f"(v[1]),  "=f"(v[2]),  "=f"(v[3]),
+        "=f"(v[4]),  "=f"(v[5]),  "=f"(v[6]),  "=f"(v[7]),
+        "=f"(v[8]),  "=f"(v[9]),  "=f"(v[10]), "=f"(v[11]),
+        "=f"(v[12]), "=f"(v[13]), "=f"(v[14]), "=f"(v[15]),
+        "=f"(v[16]), "=f"(v[17]), "=f"(v[18]), "=f"(v[19]),
+        "=f"(v[20]), "=f"(v[21]), "=f"(v[22]), "=f"(v[23]),
+        "=f"(v[24]), "=f"(v[25]), "=f"(v[26]), "=f"(v[27]),
+        "=f"(v[28]), "=f"(v[29]), "=f"(v[30]), "=f"(v[31]),
+        "=f"(v[32]), "=f"(v[33]), "=f"(v[34]), "=f"(v[35]),
+        "=f"(v[36]), "=f"(v[37]), "=f"(v[38]), "=f"(v[39]),
+        "=f"(v[40]), "=f"(v[41]), "=f"(v[42]), "=f"(v[43]),
+        "=f"(v[44]), "=f"(v[45]), "=f"(v[46]), "=f"(v[47]),
+        "=f"(v[48]), "=f"(v[49]), "=f"(v[50]), "=f"(v[51]),
+        "=f"(v[52]), "=f"(v[53]), "=f"(v[54]), "=f"(v[55]),
+        "=f"(v[56]), "=f"(v[57]), "=f"(v[58]), "=f"(v[59]),
+        "=f"(v[60]), "=f"(v[61]), "=f"(v[62]), "=f"(v[63]),
+        "=f"(raw_max0), "=f"(raw_max1)
+      : "r"(addr)
+      : "memory");
+#else
+  (void)addr;
+#pragma unroll
+  for (int x = 0; x < 64; ++x) v[x] = 0.f;
+  raw_max0 = 0.f;
+  raw_max1 = 0.f;
+#endif
+}
+
+template <class E, int kLdRedMode>
 __global__ void __launch_bounds__(32 * 6, 2)
     PipeForwardPair2Kernel(const __grid_constant__ UmmaLaunchParams lp, const float rescale_thr,
                            const int total_tiles) {
+  static_assert(kLdRedMode >= 0 && kLdRedMode <= 2, "Invalid Pair2 load-reduction mode");
   using Pl = Pair2Plan;
   constexpr int kCols = 64;
   constexpr int kOCols = 128;
@@ -503,26 +594,49 @@ __global__ void __launch_bounds__(32 * 6, 2)
         }
 
         float s[kCols];
-        Ld64(lane_base | scol, s);
-        warp_arrive(lead_sc);
+
+        // R0 preserves the unconditional score load and arrival from HEAD.
+        if constexpr (kLdRedMode == 0) {
+          Ld64(lane_base | scol, s);
+          warp_arrive(lead_sc);
+        }
 
         float tmax = -INFINITY;
         if (use_full) {
-          float e0 = fmaxf(fmaxf(s[0], s[1]), s[2]);
-          float e1 = fmaxf(fmaxf(s[3], s[4]), s[5]);
-          float e2 = fmaxf(fmaxf(s[6], s[7]), s[8]);
-          float e3 = fmaxf(fmaxf(s[9], s[10]), s[11]);
+          if constexpr (kLdRedMode == 0) {
+            float e0 = fmaxf(fmaxf(s[0], s[1]), s[2]);
+            float e1 = fmaxf(fmaxf(s[3], s[4]), s[5]);
+            float e2 = fmaxf(fmaxf(s[6], s[7]), s[8]);
+            float e3 = fmaxf(fmaxf(s[9], s[10]), s[11]);
 #pragma unroll
-          for (int c = 12; c < 60; c += 12) {
-            e0 = fmaxf(e0, fmaxf(fmaxf(s[c + 0], s[c + 1]), s[c + 2]));
-            e1 = fmaxf(e1, fmaxf(fmaxf(s[c + 3], s[c + 4]), s[c + 5]));
-            e2 = fmaxf(e2, fmaxf(fmaxf(s[c + 6], s[c + 7]), s[c + 8]));
-            e3 = fmaxf(e3, fmaxf(fmaxf(s[c + 9], s[c + 10]), s[c + 11]));
+            for (int c = 12; c < 60; c += 12) {
+              e0 = fmaxf(e0, fmaxf(fmaxf(s[c + 0], s[c + 1]), s[c + 2]));
+              e1 = fmaxf(e1, fmaxf(fmaxf(s[c + 3], s[c + 4]), s[c + 5]));
+              e2 = fmaxf(e2, fmaxf(fmaxf(s[c + 6], s[c + 7]), s[c + 8]));
+              e3 = fmaxf(e3, fmaxf(fmaxf(s[c + 9], s[c + 10]), s[c + 11]));
+            }
+            e0 = fmaxf(e0, fmaxf(s[60], s[61]));
+            e1 = fmaxf(e1, fmaxf(s[62], s[63]));
+            tmax = fmaxf(fmaxf(e0, e1), fmaxf(e2, e3)) * sl2;
+          } else if constexpr (kLdRedMode == 1) {
+            float raw_max;
+            Ld64Max(lane_base | scol, s, raw_max);
+            warp_arrive(lead_sc);
+            tmax = raw_max * sl2;
+          } else {
+            float raw_max0;
+            float raw_max1;
+            Ld32Max(lane_base | scol, s, raw_max0, raw_max1);
+            warp_arrive(lead_sc);
+            tmax = fmaxf(raw_max0, raw_max1) * sl2;
           }
-          e0 = fmaxf(e0, fmaxf(s[60], s[61]));
-          e1 = fmaxf(e1, fmaxf(s[62], s[63]));
-          tmax = fmaxf(fmaxf(e0, e1), fmaxf(e2, e3)) * sl2;
         } else {
+          // All modes use the original load and scale-before-select arithmetic.
+          if constexpr (kLdRedMode != 0) {
+            Ld64(lane_base | scol, s);
+            warp_arrive(lead_sc);
+          }
+
           uint32_t vis[2];
 #pragma unroll
           for (int w = 0; w < 2; ++w) {
@@ -696,38 +810,57 @@ __global__ void __launch_bounds__(32 * 6, 2)
   }
 }
 
+// Read once on the first eligible Pair2 launch. Both element types share
+// this selection. Invalid nonempty values select the reference implementation.
+inline int CachedLdRedMode() {
+  static const int mode = []() -> int {
+    const char* const value = std::getenv("XATTN_SCA_FWD_LD_RED");
+    if (value == nullptr || value[0] == '\0') return 1;
+    if (value[1] != '\0' || value[0] < '0' || value[0] > '2') return 0;
+    return value[0] - '0';
+  }();
+  return mode;
+}
+
 }  // namespace pair2
 
-// 0: not this body (odd group, or not compiled in), 1: launched, 2: refused.
-template <class E>
-int LaunchPair2Persistent(const UmmaLaunchParams& lp, cudaStream_t stream) {
+// Each element type and reduction mode owns an independent device cache.
+template <class E, int kLdRedMode>
+int LaunchPair2PersistentMode(const UmmaLaunchParams& lp, cudaStream_t stream) {
+  static_assert(kLdRedMode >= 0 && kLdRedMode <= 2, "Invalid Pair2 load-reduction mode");
+
   using Pl = pair2::Pair2Plan;
   const Params& hp = lp.params;
-  if (hp.group < 2 || hp.group % 2 != 0 || hp.query_heads % 2 != 0) return 0;
-  const auto kernel = &pair2::PipeForwardPair2Kernel<E>;
+  const auto kernel = &pair2::PipeForwardPair2Kernel<E, kLdRedMode>;
   const int smem_bytes = Pl::kSmemBytes;
+
   int device = 0;
   if (cudaGetDevice(&device) != cudaSuccess) {
     (void)cudaGetLastError();
     return 2;
   }
-  static std::atomic<uint64_t> ready{0};
-  static int cached_clusters[64] = {0};
-  const uint64_t bit = device >= 0 && device < 64 ? (uint64_t(1) << device) : 0;
-  int max_clusters = 0;
-  if (bit == 0 || (ready.load(std::memory_order_acquire) & bit) == 0) {
+
+  static std::atomic<int> cached_clusters[64]{};
+  std::atomic<int>* const cache =
+      device >= 0 && device < 64 ? &cached_clusters[device] : nullptr;
+  int max_clusters = cache != nullptr ? cache->load(std::memory_order_acquire) : 0;
+
+  if (max_clusters == 0) {
     if (cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
-                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes) != cudaSuccess) {
+                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             smem_bytes) != cudaSuccess) {
       (void)cudaGetLastError();
       return 2;
     }
+
     int num_sms = 0;
     if (cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) {
       (void)cudaGetLastError();
       return 2;
     }
+
     cudaLaunchConfig_t cfg{};
-    cudaLaunchAttribute attr[1];
+    cudaLaunchAttribute attr[1]{};
     attr[0].id = cudaLaunchAttributeClusterDimension;
     attr[0].val.clusterDim.x = 2;
     attr[0].val.clusterDim.y = 1;
@@ -737,32 +870,31 @@ int LaunchPair2Persistent(const UmmaLaunchParams& lp, cudaStream_t stream) {
     cfg.dynamicSmemBytes = static_cast<size_t>(smem_bytes);
     cfg.attrs = attr;
     cfg.numAttrs = 1;
-    if (cudaOccupancyMaxActiveClusters(&max_clusters, reinterpret_cast<const void*>(kernel), &cfg) !=
-            cudaSuccess ||
+
+    if (cudaOccupancyMaxActiveClusters(&max_clusters, reinterpret_cast<const void*>(kernel),
+                                       &cfg) != cudaSuccess ||
         max_clusters <= 0) {
       (void)cudaGetLastError();
       return 2;
     }
-    // cudaOccupancyMaxActiveClusters reports one cluster per SM pair (74 on B300) although two
-    // fit (2 CTAs/SM by SMEM, registers and TMEM). Same-job A/B (J258, two reps): 148 clusters
-    // bbq_mean_fwd 1.307/1.288 ms, full_32k_fwd 4.220/4.249; 74 clusters 2.031/2.032 and
-    // 5.848/5.852. The query only gates that a cluster launch is possible at all; the persistent
-    // grid has no inter-cluster waits, so if fewer clusters co-reside the rest wait, not hang.
+
+    // Preserve HEAD's persistent grid sizing. The occupancy query establishes
+    // cluster launch feasibility. The grid has no inter-cluster waits.
     max_clusters = num_sms;
-    if (bit != 0) {
-      cached_clusters[device] = max_clusters;
-      ready.fetch_or(bit, std::memory_order_release);
+
+    if (cache != nullptr) {
+      cache->store(max_clusters, std::memory_order_release);
     }
-  } else {
-    max_clusters = cached_clusters[device];
   }
+
   const int64_t nqt = (hp.q_length + kPipeRows - 1) / kPipeRows;
   const int64_t total64 = hp.batch * nqt * (hp.query_heads / 2);
   if (total64 <= 0 || total64 > INT_MAX) return 2;
   const int total_tiles = static_cast<int>(total64);
   const int clusters = total_tiles < max_clusters ? total_tiles : max_clusters;
+
   cudaLaunchConfig_t cfg{};
-  cudaLaunchAttribute attr[1];
+  cudaLaunchAttribute attr[1]{};
   attr[0].id = cudaLaunchAttributeClusterDimension;
   attr[0].val.clusterDim.x = 2;
   attr[0].val.clusterDim.y = 1;
@@ -773,6 +905,7 @@ int LaunchPair2Persistent(const UmmaLaunchParams& lp, cudaStream_t stream) {
   cfg.stream = stream;
   cfg.attrs = attr;
   cfg.numAttrs = 1;
+
   (void)cudaGetLastError();
   const cudaError_t err = cudaLaunchKernelEx(&cfg, kernel, lp, kRescaleThreshold, total_tiles);
   if (err != cudaSuccess) {
@@ -781,6 +914,23 @@ int LaunchPair2Persistent(const UmmaLaunchParams& lp, cudaStream_t stream) {
   }
   PipeLaunchCount().fetch_add(1, std::memory_order_relaxed);
   return 1;
+}
+
+// 0: not this body (odd group, or not compiled in), 1: launched, 2: refused.
+template <class E>
+int LaunchPair2Persistent(const UmmaLaunchParams& lp, cudaStream_t stream) {
+  const Params& hp = lp.params;
+  if (hp.group < 2 || hp.group % 2 != 0 || hp.query_heads % 2 != 0) return 0;
+
+  switch (pair2::CachedLdRedMode()) {
+    case 1:
+      return LaunchPair2PersistentMode<E, 1>(lp, stream);
+    case 2:
+      return LaunchPair2PersistentMode<E, 2>(lp, stream);
+    case 0:
+    default:
+      return LaunchPair2PersistentMode<E, 0>(lp, stream);
+  }
 }
 
 }  // namespace fwdpipe
