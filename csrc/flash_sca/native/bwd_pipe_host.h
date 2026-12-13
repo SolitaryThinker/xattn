@@ -22,9 +22,12 @@
 #pragma once
 
 #include <atomic>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+
+#include "flash_sca/native/params.h"
 
 namespace xattn::ops::flash_sca_native::umma {
 
@@ -51,5 +54,44 @@ inline DqPipeArm ParseDqPipeArm(const char* value) {
   return DqPipeArm::kInvalid;
 }
 }  // namespace dqpipe
+
+namespace fused5mma {
+
+inline std::atomic<int64_t>& Fused5MmaLaunchCount() {
+  static std::atomic<int64_t> count{0};
+  return count;
+}
+
+enum class Fused5MmaArm { kOn, kOff, kInvalid };
+
+inline const char* Fused5MmaArmValue() { return std::getenv("XATTN_SCA_BWD_5MMA_NONDET"); }
+
+inline Fused5MmaArm ParseFused5MmaArm(const char* value) {
+  if (value == nullptr || value[0] == '\0' || std::strcmp(value, "1") == 0) {
+    return Fused5MmaArm::kOn;
+  }
+  if (std::strcmp(value, "0") == 0) return Fused5MmaArm::kOff;
+  return Fused5MmaArm::kInvalid;
+}
+
+inline bool Fused5MmaNonDetEnabled() {
+  return ParseFused5MmaArm(Fused5MmaArmValue()) == Fused5MmaArm::kOn;
+}
+
+// Physical layout: [B, Hq, ceil(Nq/128), 8, 128, 16] with per-row float4 bank permutation.
+// Returns a negative value on invalid or overflowing allocation size.
+inline int64_t DqAccumNumFloats(const Params& p) {
+  if (p.batch < 0 || p.q_length < 0 || p.query_heads < 0) return -1;
+  if (p.batch == 0 || p.q_length == 0 || p.query_heads == 0) return 0;
+  constexpr int64_t tile = 128 * 128;
+  constexpr int64_t limit = INT64_MAX / static_cast<int64_t>(sizeof(float)) / tile;
+  const int64_t nqt = 1 + (p.q_length - 1) / 128;
+  if (p.batch > limit / p.query_heads) return -1;
+  const int64_t bh = p.batch * p.query_heads;
+  if (bh > limit / nqt) return -1;
+  return bh * nqt * tile;
+}
+
+}  // namespace fused5mma
 
 }  // namespace xattn::ops::flash_sca_native::umma

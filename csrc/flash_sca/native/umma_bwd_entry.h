@@ -27,8 +27,9 @@ enum class BackwardProduct { kDq, kDkdv, kAtomicDq };
 #define XATTN_SCA_BACKWARD_DQ_PIPE_BUCKETS(M) M(256, 64) M(256, 128) M(128, 256) M(64, 256)
 
 inline bool BackwardLeafCompiled(BackwardProduct product, int64_t d, int64_t dv) {
-  if (product != BackwardProduct::kDq && product != BackwardProduct::kDkdv) return false;
   const int kd = QkBucket(d), kv = ValueBucket(dv);
+  if (product == BackwardProduct::kAtomicDq) return kd == 128 && kv == 128;
+  if (product != BackwardProduct::kDq && product != BackwardProduct::kDkdv) return false;
 #define XATTN_SCA_MATCH_BUCKET(D, V) if (kd == D && kv == V) return true;
   XATTN_SCA_BACKWARD_BUCKETS(XATTN_SCA_MATCH_BUCKET)
   XATTN_SCA_BACKWARD_PIPE_BUCKETS(XATTN_SCA_MATCH_BUCKET)
@@ -113,5 +114,7 @@ struct BackwardLeafEntry {
 // Query and launch use the same entry. No second switch may silently select
 // a different instantiation after final preflight.
 const BackwardLeafEntry* FindBackwardLeaf(BackwardProduct product, const Params& params);
+
+void LaunchDqAccumFinalize(const Params& p, cudaStream_t stream);
 
 }  // namespace xattn::ops::flash_sca_native::umma

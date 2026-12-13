@@ -53,6 +53,11 @@ bool CanLaunchUmmaBackwardKvPipeAt(const UmmaLaunchParams&);
 template <typename E, int D, int V>
 bool LaunchUmmaBackwardKvPipeAt(const UmmaLaunchParams&, cudaStream_t);
 
+template <class E>
+bool CanLaunchUmmaBackwardFused5Mma(const UmmaLaunchParams&);
+template <class E>
+bool LaunchUmmaBackwardFused5Mma(const UmmaLaunchParams&, cudaStream_t);
+
 namespace {
 struct Row {
   BackwardProduct product;
@@ -103,9 +108,16 @@ struct Row {
 #define XATTN_SCA_DQ_PIPE_BUCKET(D, V) \
   XATTN_SCA_DQ_PIPE_ENTRY(Element::kHalf, __half, D, V) \
   XATTN_SCA_DQ_PIPE_ENTRY(Element::kBFloat16, __nv_bfloat16, D, V)
-const Row kEntries[] = {XATTN_SCA_BACKWARD_BUCKETS(XATTN_SCA_BUCKET)
-                            XATTN_SCA_BACKWARD_PIPE_BUCKETS(XATTN_SCA_PIPE_BUCKET)
-                                XATTN_SCA_BACKWARD_DQ_PIPE_BUCKETS(XATTN_SCA_DQ_PIPE_BUCKET)};
+const Row kEntries[] = {
+    XATTN_SCA_BACKWARD_BUCKETS(XATTN_SCA_BUCKET)
+    XATTN_SCA_BACKWARD_PIPE_BUCKETS(XATTN_SCA_PIPE_BUCKET)
+    XATTN_SCA_BACKWARD_DQ_PIPE_BUCKETS(XATTN_SCA_DQ_PIPE_BUCKET)
+    {BackwardProduct::kAtomicDq, Element::kHalf, 128, 128,
+     {CanLaunchUmmaBackwardFused5Mma<__half>, LaunchUmmaBackwardFused5Mma<__half>, true, 128}},
+    {BackwardProduct::kAtomicDq, Element::kBFloat16, 128, 128,
+     {CanLaunchUmmaBackwardFused5Mma<__nv_bfloat16>, LaunchUmmaBackwardFused5Mma<__nv_bfloat16>,
+      true, 128}},
+};
 #undef XATTN_SCA_DQ_PIPE_BUCKET
 #undef XATTN_SCA_DQ_PIPE_ENTRY
 #undef XATTN_SCA_PIPE_BUCKET

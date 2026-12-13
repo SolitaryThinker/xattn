@@ -451,7 +451,8 @@ Prepared PrepareCommon(const at::Tensor& q, const at::Tensor& k, const at::Tenso
                        const OptionalTensor& prev_k, const OptionalTensor& prev_v,
                        int64_t chunk_size, double scale, const OptionalTensor& q_segment,
                        const OptionalTensor& k_segment, const OptionalTensor& segment_exact,
-                       const OptionalTensor& row_lo, const OptionalTensor& row_hi, bool strict) {
+                       const OptionalTensor& row_lo, const OptionalTensor& row_hi, bool strict,
+                       bool allow_empty_backward = false) {
   TORCH_CHECK(q.is_cuda(), "native FlashSCA requires CUDA tensors");
   CheckDevice(k, q, "k");
   CheckDevice(v, q, "v");
@@ -491,7 +492,8 @@ Prepared PrepareCommon(const at::Tensor& q, const at::Tensor& k, const at::Tenso
                 "native FlashSCA previous K/V shapes are inconsistent");
   }
   const int64_t Nt = P + Nk;
-  TORCH_CHECK(Nq > 0 && Nq <= Nt, "native FlashSCA requires 0 < Nq <= total K length");
+  TORCH_CHECK((Nq > 0 && Nq <= Nt) || (allow_empty_backward && (Nq == 0 || Nt == 0)),
+              "native FlashSCA requires 0 < Nq <= total K length");
   TORCH_CHECK(Nt < (int64_t(1) << 31) - 64 && B <= 65535 && Hq <= 65535,
               "native FlashSCA problem exceeds the launch limits");
   TORCH_CHECK(q_segment.has_value() == k_segment.has_value(),
@@ -1419,11 +1421,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
     bool requested_deterministic, bool fp32_kv_grads, const OptionalTensor& bos_mask,
     NativeVisibilityPlan* visibility_plan = nullptr, InvocationWorkspace* workspace = nullptr,
     const OptionalTensor& given_delta = std::nullopt) {
-  // B300 supports only deterministic SCA: every backward takes the fixed-order schedule
-  // (kFusedKey family, row-owned direct dQ, no FP32 atomic dQ accumulator) whatever the
-  // caller's flag says. The flag stays in the signature for API compatibility only.
-  (void)requested_deterministic;
-  constexpr bool deterministic = true;
+  const bool deterministic = requested_deterministic;
   g_last_backward = {};
   g_last_backward.seq = g_backward_calls.fetch_add(1, std::memory_order_relaxed) + 1;
   // The launched-tile slot is per thread and only a launch writes it, so clear it per call:
@@ -1437,6 +1435,18 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
   TORCH_CHECK(umma::dqpipe::ParseDqPipeArm(dq_pipe_value) != umma::dqpipe::DqPipeArm::kInvalid,
               "XATTN_SCA_BWD_DQ_PIPE must be unset, empty, '0' or '1'; got '",
               std::string(dq_pipe_value != nullptr ? dq_pipe_value : ""), "'");
+  const char* const fused5_value = umma::fused5mma::Fused5MmaArmValue();
+  const auto fused5_arm = umma::fused5mma::ParseFused5MmaArm(fused5_value);
+  TORCH_CHECK(fused5_arm != umma::fused5mma::Fused5MmaArm::kInvalid,
+              "XATTN_SCA_BWD_5MMA_NONDET must be unset, empty, '0' or '1'; got '",
+              std::string(fused5_value != nullptr ? fused5_value : ""), "'");
+  const BackwardRequest request = BackwardArmOptIn();
+  const BackwardArm arm = request.arm;
+  const bool force_generic = request.force_generic;
+  const bool require_native = request.require_native;
+  const bool allow_empty_backward = !deterministic && !force_generic &&
+                                    arm != BackwardArm::kSplit &&
+                                    fused5_arm == umma::fused5mma::Fused5MmaArm::kOn;
   c10::cuda::CUDAGuard guard(q.device());
   const int dev = static_cast<int>(q.get_device());
   if (visibility_plan != nullptr) {
@@ -1454,17 +1464,30 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
   if (bos_mask) {
     TORCH_CHECK(!row_lo.has_value() && !row_hi.has_value(),
                 "native FlashSCA takes row bounds or a BOS mask, not both");
-    TORCH_CHECK(bos_mask->dim() == 2 && bos_mask->size(0) == q.size(0) &&
-                    bos_mask->size(1) >= q.size(1),
-                "native FlashSCA bos_mask must be [B, Nt] with Nt >= Nq; got ",
-                bos_mask->sizes(), " for q of ", q.sizes());
-    CheckRowBoundsMaskArgs(*bos_mask, q.size(1), bos_mask->size(1), chunk_size);
+    TORCH_CHECK(bos_mask->dim() == 2 && bos_mask->size(0) == q.size(0),
+                "native FlashSCA bos_mask must be [B, Nt]");
+    const bool empty_mask_call =
+        allow_empty_backward && (q.size(1) == 0 || bos_mask->size(1) == 0);
+    if (empty_mask_call) {
+      TORCH_CHECK(bos_mask->is_cuda() && bos_mask->scalar_type() == at::kBool,
+                  "native FlashSCA requires a CUDA bool BOS mask");
+    } else {
+      TORCH_CHECK(bos_mask->size(1) >= q.size(1),
+                  "native FlashSCA bos_mask must be [B, Nt] with Nt >= Nq; got ",
+                  bos_mask->sizes(), " for q of ", q.sizes());
+      CheckRowBoundsMaskArgs(*bos_mask, q.size(1), bos_mask->size(1), chunk_size);
+    }
     c10::cuda::CUDAGuard mask_guard(bos_mask->device());
     mask_c = bos_mask->contiguous();
   }
   Prepared prepared = PrepareCommon(q, k, v, prev_k, prev_v, chunk_size, scale, q_segment,
-                                    k_segment, segment_exact, row_lo, row_hi, strict);
+                                    k_segment, segment_exact, row_lo, row_hi, strict,
+                                    allow_empty_backward);
   Params& p = prepared.params;
+  if (bos_mask && allow_empty_backward && (p.q_length == 0 || p.total_length == 0)) {
+    TORCH_CHECK(mask_c.size(1) == p.total_length,
+                "native FlashSCA BOS mask length differs from total K length");
+  }
   if (visibility_plan != nullptr) {
     ValidatePlan(*visibility_plan, p, q, active_ws);
   }
@@ -1521,18 +1544,49 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
   p.dv = dv.data_ptr();
   if (p.batch == 0) return {dq, dk, dv, dprev_k, dprev_v};
 
+  if (allow_empty_backward && (p.q_length == 0 || p.total_length == 0)) {
+    const cudaStream_t empty_stream = at::cuda::getCurrentCUDAStream(dev);
+    auto zero_plane = [&](at::Tensor& tensor) {
+      if (tensor.numel() == 0) return;
+      C10_CUDA_CHECK(cudaMemsetAsync(
+          tensor.data_ptr(), 0,
+          static_cast<size_t>(tensor.numel()) * static_cast<size_t>(tensor.element_size()),
+          empty_stream));
+    };
+    zero_plane(dq);
+    zero_plane(dk);
+    zero_plane(dv);
+    if (dprev_k) zero_plane(*dprev_k);
+    if (dprev_v) zero_plane(*dprev_v);
+
+    g_last_backward.phases.arm = arm;
+    g_last_backward.phases.deterministic = deterministic;
+    g_last_backward.phases.delta_source =
+        given_delta ? DeltaSource::kPrecomputed : DeltaSource::kCompute;
+    g_last_backward.phases.plan = umma::MakeBackwardPlan(umma::BackwardFamily::kFusedKey, true);
+    g_last_backward.phases.generic_stages = 0u;
+    g_last_backward.qk_bucket = QkBucket(p.qk_dim);
+    g_last_backward.value_bucket = ValueBucket(p.value_dim);
+    g_last_backward.prev_length = p.prev_length;
+    g_last_backward.force_generic = force_generic;
+    g_last_backward.require_native = require_native;
+    g_last_backward.has_accumulator = false;
+    g_last_backward.launched = true;
+    RecordPhase(Phase::kDelta, Body::kNone, Body::kNone, State::kSkipped);
+    RecordPhase(Phase::kDq, Body::kNone, Body::kNone, State::kSkipped);
+    RecordPhase(Phase::kDk, Body::kNone, Body::kNone, State::kSkipped);
+    RecordPhase(Phase::kDv, Body::kNone, Body::kNone, State::kSkipped);
+    RecordRowBounds(p);
+    g_backward_launches.fetch_add(1, std::memory_order_relaxed);
+    return {dq, dk, dv, dprev_k, dprev_v};
+  }
+
   at::Tensor delta = given_delta
                          ? *given_delta
                          : EmptyCuda({p.batch, p.query_heads, p.q_length}, at::kFloat, q.device());
   p.delta = delta.data_ptr<float>();
   p.delta_source = given_delta ? DeltaSource::kPrecomputed : DeltaSource::kCompute;
 
-  // The arm decides whether dQ is reduced inside the dK/dV kernels. Hoisted above metadata
-  // allocation so any invalid/retired env raises before device allocations.
-  const BackwardRequest request = BackwardArmOptIn();
-  const BackwardArm arm = request.arm;
-  const bool force_generic = request.force_generic;
-  const bool require_native = request.require_native;
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
 
   at::Tensor bwd_meta;
@@ -1615,8 +1669,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
     phases.arm = arm;
     phases.delta_source = p.delta_source;
     phases.deterministic = deterministic;
-    phases.plan = umma::MakeBackwardPlan(
-        umma::BackwardFamily::kFusedKey, true);  // always direct: B300 is deterministic-only
+    phases.plan = umma::MakeBackwardPlan(umma::BackwardFamily::kFusedKey, true);
     if (given_delta) {
       phases.generic_stages &= ~static_cast<unsigned>(kStageDelta);
     }
@@ -1630,7 +1683,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
   g_last_backward.qk_bucket = QkBucket(p.qk_dim);
   g_last_backward.value_bucket = ValueBucket(p.value_dim);
   {
-    const auto* key_row = umma::FindBackwardLeaf(umma::BackwardProduct::kDkdv, p);
+    const auto product = phases.native.dkdv_atomic_dq ? umma::BackwardProduct::kAtomicDq
+                                                      : umma::BackwardProduct::kDkdv;
+    const auto* key_row = umma::FindBackwardLeaf(product, p);
     g_last_backward.key_rows = key_row ? key_row->key_rows : umma::kInSituKeyRowsDefault;
   }
   g_last_backward.prev_length = p.prev_length;
@@ -1672,8 +1727,14 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
 
   at::Tensor dq_accum;
   if (phases.needs_dq_accumulator()) {
-    dq_accum = at::zeros(dq.sizes(), q.options().dtype(at::kFloat));
+    TORCH_INTERNAL_ASSERT(phases.native.dkdv_atomic_dq);
+    const int64_t n_floats = umma::fused5mma::DqAccumNumFloats(p);
+    TORCH_CHECK(n_floats > 0, "native FlashSCA fused 5mma accumulator size overflow");
+    dq_accum = EmptyCuda({n_floats}, at::kFloat, q.device());
     p.dq_accum = dq_accum.data_ptr<float>();
+    TORCH_CHECK(p.dq_accum != nullptr &&
+                    (reinterpret_cast<uintptr_t>(p.dq_accum) & 15u) == 0u,
+                "native FlashSCA fused 5mma accumulator must be 16-byte aligned");
   }
   int32_t* kv_ljf_ptr = nullptr;
   int32_t* q_ljf_ptr = nullptr;
@@ -1691,6 +1752,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
     kv_cnt_ptr = reinterpret_cast<unsigned int*>(wl_base + kv_wl_ints + q_wl_ints);
     dq_cnt_ptr = kv_cnt_ptr + 1;
   }
+  if (phases.native.dkdv_atomic_dq) {
+    q_ljf_ptr = nullptr;
+    dq_cnt_ptr = nullptr;
+  }
   umma.launch.kv_ljf_order = kv_ljf_ptr;
   umma.launch.q_ljf_order = q_ljf_ptr;
   umma.launch.kv_counter = kv_cnt_ptr;
@@ -1699,6 +1764,16 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
   TORCH_CHECK(CheckBackwardPhases(p, umma.launch, phases, &reason),
               "native FlashSCA backward: phases do not cover this call: ",
               reason ? reason : "?");
+  if (phases.native.dkdv_atomic_dq) {
+    TORCH_INTERNAL_ASSERT(dq_accum.defined());
+    const int64_t n_floats = umma::fused5mma::DqAccumNumFloats(p);
+    TORCH_INTERNAL_ASSERT(dq_accum.numel() == n_floats && dq_accum.scalar_type() == at::kFloat);
+    C10_CUDA_CHECK(
+        cudaMemsetAsync(p.dq_accum, 0, static_cast<size_t>(n_floats) * sizeof(float), stream));
+    if (visibility_plan != nullptr && kv_ljf_ptr != nullptr && kv_cnt_ptr != nullptr) {
+      C10_CUDA_CHECK(cudaMemsetAsync(kv_cnt_ptr, 0, sizeof(unsigned int), stream));
+    }
+  }
   if (phases.zero_prev && dprev_k && dprev_k->defined()) {
     dprev_k->zero_();
     dprev_v->zero_();
@@ -1729,9 +1804,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
     LaunchBackwardPhases(p, umma.launch, phases, stream, /*tables_ready_on_fork=*/true,
                          bsync.dq_stream, bsync.meta_done, /*skip_recheck=*/true);
   }
-  if (phases.native.dkdv) g_last_backward.key_rows = umma::InSituLaunchedKeyRows();
-  if (phases.needs_dq_accumulator()) {
-    dq.copy_(dq_accum.mul_(p.scale));
+  if (phases.native.dkdv || phases.native.dkdv_atomic_dq) {
+    g_last_backward.key_rows = umma::InSituLaunchedKeyRows();
+  }
+  if (phases.native.dkdv_atomic_dq) {
+    TORCH_INTERNAL_ASSERT(phases.needs_dq_accumulator());
+    TORCH_INTERNAL_ASSERT(dq_accum.defined());
+    umma::LaunchDqAccumFinalize(p, stream);
   }
   RecordRowBounds(p);
   g_last_backward.has_accumulator = dq_accum.defined();
@@ -2336,6 +2415,14 @@ void DefineNativeFlashSCAOps(py::module& m) {
            "empty); never reset, read it by difference across a call. The backward record's "
            "key_rows is 128 for this leaf and for the two-stage fused M128 leaf alike, so this "
            "count is what tells them apart")
+      .def("_flash_sca_native_fused_5mma_launches",
+           [] {
+             return flash_sca_native::umma::fused5mma::Fused5MmaLaunchCount().load(
+                 std::memory_order_relaxed);
+           },
+           "Launches of the non-deterministic fused 5-MMA backward kernel enqueued in this "
+           "process; read by difference across calls (CUDA Graph replay does not rerun the host "
+           "launcher)")
       .def("_flash_sca_native_dq_pipe_launches",
            [] {
              return flash_sca_native::umma::dqpipe::DqPipeLaunchCount().load(

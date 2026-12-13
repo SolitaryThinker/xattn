@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "flash_sca/native/bwd_pipe_host.h"
 #include "flash_sca/native/dispatch_tag.cuh"
 #include "flash_sca/native/row_bounds.h"
 #include "flash_sca/native/umma_bwd.h"
@@ -358,22 +359,40 @@ umma::BackwardSupport QueryNativeSupport(const umma::UmmaLaunchParams& call,
   // This mount has no omitted-region initializer. An entry may accept the
   // operands but still not supply a complete producer for this schedule.
   support.dkdv = support.dkdv && support.dkdv_writes_whole_plane;
+  if (!phases->deterministic && phases->arm != BackwardArm::kSplit &&
+      umma::fused5mma::Fused5MmaNonDetEnabled()) {
+    LeafEligibility atomic_eligibility = LeafEligibility::kNotCompiled;
+    bool whole_atomic = false;
+    const bool accepted =
+        QueryLeaf(umma::BackwardProduct::kAtomicDq, call, &atomic_eligibility, &whole_atomic);
+    support.dkdv_atomic_dq = accepted && whole_atomic;
+    if (support.dkdv_atomic_dq) {
+      support.dkdv_writes_whole_plane = true;
+      phases->key_eligibility = atomic_eligibility;
+    }
+  }
   return support;
 }
 
 // Available bits are capabilities, not simultaneous writers. Prefer an
-// eligible requested atomic family; otherwise construct the complete mixed
-// direct route, including native keys with generic row-dQ on det-off calls.
+// eligible requested atomic family when non-deterministic; otherwise construct
+// the complete direct deterministic schedule unchanged.
 void SelectWriters(BackwardPhases* phases) {
   const auto& available = phases->available;
-  // B300 is deterministic-only: the atomic-dQ key writer (kFusedAtomicDq, unordered FP32
-  // red.global.add into dq_accum) is never selected, whatever phases->deterministic says.
   auto& selected = phases->native;
   selected = {};
-  selected.dq = available.dq;
-  selected.dkdv = available.dkdv;
-  selected.dkdv_writes_whole_plane = selected.dkdv && available.dkdv_writes_whole_plane;
-  phases->plan = umma::MakeBackwardPlan(umma::BackwardFamily::kFusedKey, true);
+  const bool atomic = !phases->deterministic && phases->arm != BackwardArm::kSplit &&
+                      available.dkdv_atomic_dq && available.dkdv_writes_whole_plane;
+  if (atomic) {
+    selected.dkdv_atomic_dq = true;
+    selected.dkdv_writes_whole_plane = true;
+    phases->plan = umma::MakeBackwardPlan(umma::BackwardFamily::kFusedAtomicDq, false);
+  } else {
+    selected.dq = available.dq;
+    selected.dkdv = available.dkdv;
+    selected.dkdv_writes_whole_plane = selected.dkdv && available.dkdv_writes_whole_plane;
+    phases->plan = umma::MakeBackwardPlan(umma::BackwardFamily::kFusedKey, true);
+  }
   phases->generic_stages =
       phases->delta_source == DeltaSource::kPrecomputed ? 0u : static_cast<unsigned>(kStageDelta);
   if (!selected.dq && !selected.dkdv_atomic_dq) phases->generic_stages |= kStageDq;
