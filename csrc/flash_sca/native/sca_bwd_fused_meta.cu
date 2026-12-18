@@ -55,7 +55,7 @@ __device__ __forceinline__ unsigned H36ScanContigU4(const uint4* __restrict__ ve
   return acc;
 }
 
-__global__ void H36ScanKv(Params p, FusedCohortScratch s) {
+__global__ void __launch_bounds__(256) H36ScanKv(Params p, FusedCohortScratch s) {
   const int part = blockIdx.x;
   const int b = blockIdx.y;
   const int t = threadIdx.x;
@@ -112,6 +112,50 @@ __global__ void H36ScanKv(Params p, FusedCohortScratch s) {
       s.h36_partials[out + 0] = bv << 16;
       s.h36_partials[out + 1] = bk << 16;
     }
+  } else if (Hkv <= 16 && kv_aligned && kv_contig) {
+    // Coalesced contiguous LDG.128 streaming for non-pow2 Hkv <= 16 (e.g. R2 Hkv=6):
+    // pack rows_per_blk = 16 / Hkv complete rows per block step so each active thread
+    // hits a constant hk = (t >> 4) % Hkv with 2x ILP and 1 syncthreads.
+    const int rows_per_blk = 16 / Hkv;
+    const int active_sw = rows_per_blk * Hkv;
+    const int sw = t >> 4;
+    const int active_threads = active_sw * 16;
+    const int64_t blk_u4 = int64_t(active_threads);
+    const int64_t step_u4 = int64_t(SCA_H39_KV_PARTS) * blk_u4;
+    const int64_t start_u4 = int64_t(part) * blk_u4 + t;
+    unsigned mv = 0, mk = 0;
+    if (t < active_threads) {
+      if (p.k_length > 0) {
+        const int64_t n_u4 = p.k_length * Hkv * 16;
+        const int64_t base = int64_t(b) * n_u4;
+        mv = max(mv, H36ScanContigU4(static_cast<const uint4*>(p.v.ptr) + base, n_u4, start_u4, step_u4));
+        mk = max(mk, H36ScanContigU4(static_cast<const uint4*>(p.k.ptr) + base, n_u4, start_u4, step_u4));
+      }
+      if (p.prev_length > 0) {
+        const int64_t n_u4 = p.prev_length * Hkv * 16;
+        const int64_t base = int64_t(b) * n_u4;
+        mv = max(mv, H36ScanContigU4(static_cast<const uint4*>(p.prev_v.ptr) + base, n_u4, start_u4, step_u4));
+        mk = max(mk, H36ScanContigU4(static_cast<const uint4*>(p.prev_k.ptr) + base, n_u4, start_u4, step_u4));
+      }
+    }
+    mv = H36Sub16Max(mv);
+    mk = H36Sub16Max(mk);
+    __shared__ unsigned sm_v[16], sm_k[16];
+    if ((t & 15) == 0) {
+      sm_v[sw] = (sw < active_sw) ? mv : 0u;
+      sm_k[sw] = (sw < active_sw) ? mk : 0u;
+    }
+    __syncthreads();
+    if (t < Hkv) {
+      unsigned bv = 0, bk = 0;
+      for (int g = t; g < active_sw; g += Hkv) {
+        bv = max(bv, sm_v[g]);
+        bk = max(bk, sm_k[g]);
+      }
+      const int64_t out = ((int64_t(b) * Hkv + t) * SCA_H39_KV_PARTS + part) * 2;
+      s.h36_partials[out + 0] = bv << 16;
+      s.h36_partials[out + 1] = bk << 16;
+    }
   } else {
     const int row_lane = t >> 4, col_u4 = t & 15;
     const int row_step = SCA_H39_KV_PARTS * 16, row_init = part * 16 + row_lane;
@@ -125,11 +169,25 @@ __global__ void H36ScanKv(Params p, FusedCohortScratch s) {
                              (p.batch <= 1 || (op.batch_stride & 7) == 0) &&
                              (seq_len <= 1 || (op.row_stride & 7) == 0) &&
                              (Hkv <= 1 || (op.head_stride & 7) == 0);
-        for (int64_t r = row_init; r < seq_len; r += row_step) {
-          const int64_t elem_off = int64_t(b) * op.batch_stride + r * op.row_stride +
-                                   int64_t(hk) * op.head_stride + col_u4 * 8;
-          if (aligned) acc = max(acc, H36AbsBf16U4(__ldg(reinterpret_cast<const uint4*>(sc + elem_off))));
-          else {
+        if (aligned) {
+          int64_t r = row_init;
+          for (; r + row_step < seq_len; r += row_step * 2) {
+            const int64_t off0 = int64_t(b) * op.batch_stride + r * op.row_stride +
+                                 int64_t(hk) * op.head_stride + col_u4 * 8;
+            const int64_t off1 = off0 + int64_t(row_step) * op.row_stride;
+            const uint4 a = __ldg(reinterpret_cast<const uint4*>(sc + off0));
+            const uint4 c = __ldg(reinterpret_cast<const uint4*>(sc + off1));
+            acc = max(acc, max(H36AbsBf16U4(a), H36AbsBf16U4(c)));
+          }
+          if (r < seq_len) {
+            const int64_t off0 = int64_t(b) * op.batch_stride + r * op.row_stride +
+                                 int64_t(hk) * op.head_stride + col_u4 * 8;
+            acc = max(acc, H36AbsBf16U4(__ldg(reinterpret_cast<const uint4*>(sc + off0))));
+          }
+        } else {
+          for (int64_t r = row_init; r < seq_len; r += row_step) {
+            const int64_t elem_off = int64_t(b) * op.batch_stride + r * op.row_stride +
+                                     int64_t(hk) * op.head_stride + col_u4 * 8;
 #pragma unroll
             for (int e = 0; e < 8; ++e) acc = max(acc, H36FiniteAbsBf16(sc[elem_off + e]));
           }
@@ -156,7 +214,7 @@ __global__ void H36ScanKv(Params p, FusedCohortScratch s) {
   }
 }
 
-__global__ void H36ScanTileAndChoose(Params p, FusedCohortScratch s) {
+__global__ void __launch_bounds__(256) H36ScanTileAndChoose(Params p, FusedCohortScratch s) {
   const int qt = blockIdx.x;
   const int b = blockIdx.y;
   const int t = threadIdx.x;
@@ -224,6 +282,46 @@ __global__ void H36ScanTileAndChoose(Params p, FusedCohortScratch s) {
       sm_do[0 + dh] = m0 << 16;
       sm_do[16 + dh] = m1 << 16;
       sm_do[32 + dh] = m2 << 16;
+    }
+  } else if (Hq <= 16 && dy_aligned && sm_all_live) {
+    unsigned m0 = 0;
+    if (dh < Hq) {
+      const int64_t row_stride_u4 = int64_t(Hq) * 16;
+      const uint4* __restrict__ base =
+          dy_vec + (int64_t(b) * p.q_length + r0) * row_stride_u4 + dh * 16 + col_u4;
+      for (int r = 0; r < 128; r += 2) {
+        const uint4* p0 = base + int64_t(r) * row_stride_u4;
+        const uint4* p1 = p0 + row_stride_u4;
+        const uint4 a0 = __ldg(p0);
+        const uint4 b0 = __ldg(p1);
+        m0 = max(m0, max(H36AbsBf16U4(a0), H36AbsBf16U4(b0)));
+      }
+    }
+    m0 = H36Sub16Max(m0);
+    if (col_u4 == 0 && dh < Hq) sm_do[dh] = m0 << 16;
+  } else if (Hq <= 32 && dy_aligned && sm_all_live) {
+    unsigned m0 = 0, m1 = 0;
+    const bool has1 = (16 + dh) < Hq;
+    const int64_t row_stride_u4 = int64_t(Hq) * 16;
+    const uint4* __restrict__ base =
+        dy_vec + (int64_t(b) * p.q_length + r0) * row_stride_u4 + dh * 16 + col_u4;
+    for (int r = 0; r < 128; r += 2) {
+      const uint4* p0 = base + int64_t(r) * row_stride_u4;
+      const uint4* p1 = p0 + row_stride_u4;
+      const uint4 a0 = __ldg(p0);
+      const uint4 b0 = __ldg(p1);
+      m0 = max(m0, max(H36AbsBf16U4(a0), H36AbsBf16U4(b0)));
+      if (has1) {
+        const uint4 a1 = __ldg(p0 + 256);
+        const uint4 b1 = __ldg(p1 + 256);
+        m1 = max(m1, max(H36AbsBf16U4(a1), H36AbsBf16U4(b1)));
+      }
+    }
+    m0 = H36Sub16Max(m0);
+    m1 = H36Sub16Max(m1);
+    if (col_u4 == 0) {
+      sm_do[dh] = m0 << 16;
+      if (has1) sm_do[16 + dh] = m1 << 16;
     }
   } else if (Hq <= 64 && dy_aligned) {
     unsigned mdo[4] = {0, 0, 0, 0};
@@ -466,8 +564,9 @@ bool Valid(const Params& p, const FusedCohortScratch& s) {
 // One CTA owns one query tile and computes its complete sparse contributor
 // order. No scheduling-dependent operation participates in that order.
 template<int Stripes>
-__global__ void BuildPairs(Params p, FusedCohortScratch s) {
+__global__ __launch_bounds__(128) void BuildPairs(Params p, FusedCohortScratch s) {
   __shared__ int lows[128], highs[128];
+  __shared__ int s_min_lo[4], s_max_hi[4], s_max_lo[4], s_min_hi[4];
   extern __shared__ int admitted[];
   const int qt = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
   const int64_t row = int64_t(qt) * 128 + t;
@@ -479,16 +578,47 @@ __global__ void BuildPairs(Params p, FusedCohortScratch s) {
   }
   lows[t] = lo;
   highs[t] = hi;
+  const bool row_live = (lo <= hi);
+  const int w_min_lo = __reduce_min_sync(0xffffffffu, row_live ? lo : INT_MAX);
+  const int w_max_hi = __reduce_max_sync(0xffffffffu, row_live ? hi : -1);
+  const int w_max_lo = __reduce_max_sync(0xffffffffu, row_live ? lo : INT_MAX);
+  const int w_min_hi = __reduce_min_sync(0xffffffffu, row_live ? hi : -1);
+  if ((t & 31) == 0) {
+    const int w = t >> 5;
+    s_min_lo[w] = w_min_lo;
+    s_max_hi[w] = w_max_hi;
+    s_max_lo[w] = w_max_lo;
+    s_min_hi[w] = w_min_hi;
+  }
   __syncthreads();
+  const int tile_min_lo = min(min(s_min_lo[0], s_min_lo[1]), min(s_min_lo[2], s_min_lo[3]));
+  const int tile_max_hi = max(max(s_max_hi[0], s_max_hi[1]), max(s_max_hi[2], s_max_hi[3]));
+  const int tile_max_lo = max(max(s_max_lo[0], s_max_lo[1]), max(s_max_lo[2], s_max_lo[3]));
+  const int tile_min_hi = min(min(s_min_hi[0], s_min_hi[1]), min(s_min_hi[2], s_min_hi[3]));
+  const int kt_begin = (tile_min_lo <= tile_max_hi) ? (tile_min_lo >> 7) : s.nkt;
+  const int kt_end = (tile_min_lo <= tile_max_hi) ? min(s.nkt - 1, tile_max_hi >> 7) : -1;
+
   for (int kt = t; kt < s.nkt; kt += 128) {
+    if (kt < kt_begin || kt > kt_end) {
+      admitted[kt] = 0;
+      s.pairs[(int64_t(b) * s.nkt + kt) * s.nqt + qt] = -1;
+      continue;
+    }
     const int64_t kl = int64_t(kt) * 128;
     const int64_t kh = (kl + 127 < p.total_length) ? kl + 127 : p.total_length - 1;
+    if (tile_max_lo <= kl && tile_min_hi >= kh) {
+      admitted[kt] = 3;
+      continue;
+    }
     int live = 0, full = 1;
     for (int r = 0; r < 128; ++r) {
       if (lows[r] <= highs[r] && lows[r] <= kh && highs[r] >= kl) live = 1;
       if (lows[r] > kl || highs[r] < kh) full = 0;
     }
     admitted[kt] = live ? (2 | full) : 0;
+    if (!live) {
+      s.pairs[(int64_t(b) * s.nkt + kt) * s.nqt + qt] = -1;
+    }
   }
   __syncthreads();
   if (t == 0) {
@@ -496,14 +626,12 @@ __global__ void BuildPairs(Params p, FusedCohortScratch s) {
     __shared__ int last_kt[4];
     #pragma unroll
     for (int st = 0; st < Stripes; ++st) { ordinal[st] = 0; last_kt[st] = -1; }
-    for (int kt = 0; kt < s.nkt; ++kt) {
+    for (int kt = kt_begin; kt <= kt_end; ++kt) {
       const int st = kt % Stripes;
       if (admitted[kt]) {
         s.pairs[(int64_t(b) * s.nkt + kt) * s.nqt + qt] =
             ((ordinal[st]++ << 1) | (admitted[kt] & 1));
         last_kt[st] = kt;
-      } else {
-        s.pairs[(int64_t(b) * s.nkt + kt) * s.nqt + qt] = -1;
       }
     }
     #pragma unroll
@@ -715,7 +843,7 @@ cudaError_t LaunchFusedCohortMetadata(const UmmaLaunchParams& launch,
                                     cudaStream_t stream) {
   const Params& p = launch.params;
   if (!Valid(p, s)) return cudaErrorInvalidValue;
-#if SCA_H14_ADAPTIVE && !SCA_H14_PERSIST
+#if (SCA_H14_ADAPTIVE || SCA_H36_RUNTIME_STRIPES) && !SCA_H14_PERSIST
   if (s.stripes == 1)
     BuildPairs<1><<<dim3(s.nqt, unsigned(p.batch)), 128, size_t(s.nkt) * sizeof(int), stream>>>(p, s);
   else if (s.stripes == 2)
@@ -783,7 +911,7 @@ cudaError_t LaunchFusedCohortFinalizeT(const UmmaLaunchParams& launch,
 cudaError_t LaunchFusedCohortFinalize(const UmmaLaunchParams& launch,
                                     const FusedCohortScratch& s,
                                     int b, int hk, cudaStream_t stream) {
-#if SCA_H14_ADAPTIVE && !SCA_H14_PERSIST
+#if (SCA_H14_ADAPTIVE || SCA_H36_RUNTIME_STRIPES) && !SCA_H14_PERSIST
   if (s.stripes == 1) return LaunchFusedCohortFinalizeT<1>(launch, s, b, hk, stream);
   if (s.stripes == 2) return LaunchFusedCohortFinalizeT<2>(launch, s, b, hk, stream);
 #endif

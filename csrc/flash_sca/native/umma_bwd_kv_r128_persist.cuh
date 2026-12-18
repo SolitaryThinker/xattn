@@ -154,10 +154,18 @@ __global__ void __launch_bounds__(kThreads, 1) BackwardKvR128PersistKernel(
         t.w = static_cast<int32_t>(atomicAdd(lp.kv_counter, 1u));
         int64_t b = 0, hk = 0, kt = 0, qf = 1, ql = 0;
         if (t.w < total_work) {
-          const uint32_t packed = static_cast<uint32_t>(lp.kv_ljf_order[t.w]);
-          b = static_cast<int64_t>(packed >> 24);
-          hk = static_cast<int64_t>((packed >> 16) & 0xffu);
-          kt = static_cast<int64_t>(packed & 0xffffu);
+          if (lp.kv_ljf_order != nullptr) {
+            const uint32_t packed = static_cast<uint32_t>(lp.kv_ljf_order[t.w]);
+            b = static_cast<int64_t>(packed >> 24);
+            hk = static_cast<int64_t>((packed >> 16) & 0xffu);
+            kt = static_cast<int64_t>(packed & 0xffffu);
+          } else {
+            const int64_t rem = static_cast<int64_t>(t.w);
+            kt = rem % nkt;
+            const int64_t bh = rem / nkt;
+            hk = bh % p.kv_heads;
+            b = bh / p.kv_heads;
+          }
           QueryTileEnvelope<kKeyRows>(p, b, kt, kt * kKeyRows, kt * kKeyRows + kKeyRows - 1, &qf,
                                       &ql);
         }

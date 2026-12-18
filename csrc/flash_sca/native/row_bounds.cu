@@ -273,6 +273,21 @@ __global__ void SegmentIdsFromBosKernel(const unsigned char* __restrict__ bos,
   }
 }
 
+__global__ void __launch_bounds__(kRowsPerBlock)
+AnalyticRowBoundsKernel(int32_t* __restrict__ lo_out, int32_t* __restrict__ hi_out,
+                        int64_t q_length, int64_t shift, int32_t chunk, int strict) {
+  const int64_t b = blockIdx.y;
+  const int64_t i = int64_t(blockIdx.x) * kRowsPerBlock + threadIdx.x;
+  if (i >= q_length) return;
+  const bool pow2_chunk = (chunk > 0) && ((chunk & (chunk - 1)) == 0);
+  const int64_t pos = i + shift;
+  const int64_t lo = ChunkBase(pos, chunk, pow2_chunk);
+  const int64_t hi = pos - strict;
+  const int64_t at = b * q_length + i;
+  lo_out[at] = static_cast<int32_t>(lo);
+  hi_out[at] = static_cast<int32_t>(hi);
+}
+
 }  // namespace
 
 void LaunchRowBoundsFromBos(const unsigned char* bos, int32_t* lo, int32_t* hi, int64_t batch,
@@ -297,6 +312,18 @@ void LaunchRowBoundsFromBos(const unsigned char* bos, int32_t* lo, int32_t* hi, 
         bos, lo, hi, nullptr, total, q_length, shift, chunk_size,
         strict_past ? 1 : 0, reset ? 1 : 0, row_stride);
   }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void LaunchAnalyticRowBoundsInto(int32_t* lo, int32_t* hi, int64_t batch, int64_t total,
+                                 int64_t q_length, int64_t shift, int32_t chunk_size,
+                                 bool strict_past, cudaStream_t stream) {
+  (void)total;
+  if (batch <= 0 || q_length <= 0) return;
+  const dim3 grid(static_cast<unsigned>((q_length + kRowsPerBlock - 1) / kRowsPerBlock),
+                  static_cast<unsigned>(batch));
+  AnalyticRowBoundsKernel<<<grid, kRowsPerBlock, 0, stream>>>(
+      lo, hi, q_length, shift, chunk_size, strict_past ? 1 : 0);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

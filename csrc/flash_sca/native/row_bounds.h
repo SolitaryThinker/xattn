@@ -64,6 +64,8 @@ struct RowBoundsArgs {
 // the cumsum and uses RowBoundsKernel instead. The two routes compute the same integers, so
 // where the switch happens changes nothing but the cost.
 constexpr int64_t kMaskMaxKeys = 131072;
+// LaunchRowBoundsFromBos uses O(1) static shared memory and int32 key indices.
+constexpr int64_t kBosMaskMaxKeys = 1048576;
 
 struct RowBoundsMaskArgs {
   const uint8_t* mask = nullptr;  // [batch, total], bool: 1 starts a segment
@@ -120,6 +122,12 @@ void LaunchRowBoundsFromBos(const unsigned char* bos, int32_t* lo, int32_t* hi,
                             int32_t chunk_size, bool strict_past, bool reset,
                             cudaStream_t stream, int32_t* tile_bounds_out = nullptr,
                             bool tile128 = false, int64_t bos_batch_stride = -1);
+
+// Analytic (no BOS/segment) per-row sliding-chunk bounds materialized into int32 [B, Nq]
+// buffers for fused-cohort backward when bos_mask=None.
+void LaunchAnalyticRowBoundsInto(int32_t* lo, int32_t* hi, int64_t batch, int64_t total,
+                                 int64_t q_length, int64_t shift, int32_t chunk_size,
+                                 bool strict_past, cudaStream_t stream);
 
 void LaunchSegmentIdsFromBos(const unsigned char* bos, int64_t* ids, int64_t batch,
                              int64_t total, cudaStream_t stream);

@@ -38,6 +38,10 @@ static_assert(SCA_H14_SLOTS >= 1 && SCA_H14_SLOTS <= 4);
 #define SCA_H14_ADAPTIVE (!SCA_H36_FP16_DQ)
 #endif
 static_assert(SCA_H14_ADAPTIVE == 0 || SCA_H14_ADAPTIVE == 1);
+#ifndef SCA_H36_RUNTIME_STRIPES
+#define SCA_H36_RUNTIME_STRIPES 1
+#endif
+static_assert(SCA_H36_RUNTIME_STRIPES == 0 || SCA_H36_RUNTIME_STRIPES == 1);
 
 namespace xattn::ops::flash_sca_native::umma {
 
@@ -62,7 +66,7 @@ struct FusedCohortScratch {
 };
 
 inline int FusedStripeCount(const FusedCohortScratch& s) {
-#if SCA_H14_ADAPTIVE && !SCA_H14_PERSIST
+#if (SCA_H14_ADAPTIVE || SCA_H36_RUNTIME_STRIPES) && !SCA_H14_PERSIST
   return s.stripes;
 #else
   (void)s;
@@ -70,7 +74,7 @@ inline int FusedStripeCount(const FusedCohortScratch& s) {
 #endif
 }
 inline bool ValidFusedStripes(const FusedCohortScratch& s) {
-#if SCA_H14_ADAPTIVE && !SCA_H14_PERSIST
+#if (SCA_H14_ADAPTIVE || SCA_H36_RUNTIME_STRIPES) && !SCA_H14_PERSIST
   return s.stripes == 1 || s.stripes == 2 || s.stripes == SCA_H6_STRIPES;
 #else
   return s.stripes == SCA_H6_STRIPES;
@@ -83,7 +87,7 @@ cudaError_t LaunchH36TileScales(const UmmaLaunchParams& p, const FusedCohortScra
                                 cudaStream_t stream);
 cudaError_t LaunchH36Scales(const UmmaLaunchParams& p, const FusedCohortScratch& s,
                             cudaStream_t stream);
-bool CanLaunchFusedCohort(const UmmaLaunchParams& p);
+bool CanLaunchFusedCohort(const UmmaLaunchParams& p, bool allow_analytic = false);
 cudaError_t LaunchFusedCohort(const UmmaLaunchParams& p, const FusedCohortScratch& s,
                        int b, int hk, cudaStream_t stream);
 cudaError_t LaunchFusedCohortPersistent(const UmmaLaunchParams& p, const FusedCohortScratch& s,
