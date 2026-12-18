@@ -1,0 +1,117 @@
+#pragma once
+#ifndef XATTN_FUSED_AOS4
+#define XATTN_FUSED_AOS4 1
+#endif
+
+#include "flash_sca/native/umma_params.h"
+// H39 rev 1: Per-(b,hk,qt,gh) query-tile power-of-two scaling eliminates cross-head, cross-batch,
+// and aligned-128-row dynamic-range loss while remaining 100% device-only & CUDA-Graph safe.
+#ifndef SCA_H36_FP16_DQ
+#define SCA_H36_FP16_DQ 1
+#endif
+static_assert(SCA_H36_FP16_DQ == 0 || SCA_H36_FP16_DQ == 1);
+#ifndef SCA_H36_SCAN_VEC
+#define SCA_H36_SCAN_VEC 1
+#endif
+#ifndef SCA_H36_SCAN_CTAS
+#define SCA_H36_SCAN_CTAS 592
+#endif
+#ifndef SCA_H39_KV_PARTS
+#define SCA_H39_KV_PARTS 64
+#endif
+static_assert(SCA_H36_SCAN_VEC == 0 || SCA_H36_SCAN_VEC == 1);
+static_assert(SCA_H36_SCAN_CTAS > 0 && SCA_H36_SCAN_CTAS <= 65535);
+static_assert(SCA_H39_KV_PARTS > 0 && SCA_H39_KV_PARTS <= 64);
+
+#ifndef SCA_H6_STRIPES
+#define SCA_H6_STRIPES 2
+#endif
+static_assert(SCA_H6_STRIPES == 1 || SCA_H6_STRIPES == 2 || SCA_H6_STRIPES == 4);
+#ifndef SCA_H6_SKIP_CLEAR
+#define SCA_H6_SKIP_CLEAR 1
+#endif
+static_assert(SCA_H6_SKIP_CLEAR == 0 || SCA_H6_SKIP_CLEAR == 1);
+#ifndef SCA_H14_PERSIST
+#define SCA_H14_PERSIST 0
+#endif
+static_assert(SCA_H14_PERSIST == 0 || SCA_H14_PERSIST == 1);
+#ifndef SCA_H14_SLOTS
+#define SCA_H14_SLOTS 2
+#endif
+static_assert(SCA_H14_SLOTS >= 1 && SCA_H14_SLOTS <= 4);
+#ifndef SCA_H14_ADAPTIVE
+#define SCA_H14_ADAPTIVE (!SCA_H36_FP16_DQ)
+#endif
+static_assert(SCA_H14_ADAPTIVE == 0 || SCA_H14_ADAPTIVE == 1);
+
+namespace xattn::ops::flash_sca_native::umma {
+
+// All storage is caller-owned and must remain alive through stream completion.
+struct FusedCohortScratch {
+  float* dq;             // [stripes,nqt,group,128,128]; FP32 normally,
+                         // H36: storage handle for scaled FP16 (reinterpret before indexing)
+  int32_t* pairs;         // [batch, nkt, nqt]; -1 or (is_last<<30)|(ord<<1)|FullTile
+  int32_t* turns;         // [SCA_H6_STRIPES, nqt, group]
+  unsigned* counter;     // one scheduling counter
+  int nqt, nkt;
+  int32_t* ranges = nullptr; // [batch,nkt,2], inclusive first/last query tile;
+                            // SKIP_CLEAR appends [batch,nqt] present-stripe masks
+  int32_t* epochs = nullptr;          // [nqt, group] monotonic live-cohort epoch (H14 persist)
+  unsigned* stripes_done = nullptr;   // [nqt, group] completed-stripe counter (H14 persist)
+  int32_t* live_epoch_base = nullptr; // [batch, nqt] cumulative live batches before b
+  int32_t* present_masks = nullptr;   // [batch, nqt] present-stripe bitmask
+  int stripes = SCA_H6_STRIPES;       // runtime stripe count; persistent uses fixed macro
+  float* h36_scales = nullptr; // [B, nqt, Hq, 2]: (inv_scale, fwd_scale incl p.scale)
+  unsigned* h36_partials = nullptr; // [B, Hkv, SCA_H39_KV_PARTS, 2] integer max-abs (V, K) partials
+
+};
+
+inline int FusedStripeCount(const FusedCohortScratch& s) {
+#if SCA_H14_ADAPTIVE && !SCA_H14_PERSIST
+  return s.stripes;
+#else
+  (void)s;
+  return SCA_H6_STRIPES;
+#endif
+}
+inline bool ValidFusedStripes(const FusedCohortScratch& s) {
+#if SCA_H14_ADAPTIVE && !SCA_H14_PERSIST
+  return s.stripes == 1 || s.stripes == 2 || s.stripes == SCA_H6_STRIPES;
+#else
+  return s.stripes == SCA_H6_STRIPES;
+#endif
+}
+
+cudaError_t LaunchH36ScanKv(const UmmaLaunchParams& p, const FusedCohortScratch& s,
+                            cudaStream_t stream);
+cudaError_t LaunchH36TileScales(const UmmaLaunchParams& p, const FusedCohortScratch& s,
+                                cudaStream_t stream);
+cudaError_t LaunchH36Scales(const UmmaLaunchParams& p, const FusedCohortScratch& s,
+                            cudaStream_t stream);
+bool CanLaunchFusedCohort(const UmmaLaunchParams& p);
+cudaError_t LaunchFusedCohort(const UmmaLaunchParams& p, const FusedCohortScratch& s,
+                       int b, int hk, cudaStream_t stream);
+cudaError_t LaunchFusedCohortPersistent(const UmmaLaunchParams& p, const FusedCohortScratch& s,
+                                        cudaStream_t stream);
+
+// Explicit row bounds, D=Dv=128, contiguous DPS outputs. These wrappers
+// return cudaErrorInvalidValue on preflight refusal and otherwise return the
+// CUDA launch/API status. No synchronization or allocation is performed.
+// Build once per call. Each kt's consumer must visit qt in descending order;
+// the ordinal orders contributors to each qt in ASCENDING kt order.
+cudaError_t LaunchFusedCohortMetadata(const UmmaLaunchParams& p,
+                                    const FusedCohortScratch& s,
+                                    cudaStream_t stream);
+// Reset before every (batch, kv-head) cohort, on the same stream as its core.
+// SKIP_CLEAR resets only turns/counter: ordinal zero COPYs every present tile.
+// Legacy mode additionally clears all stripes; masks suppress absent loads.
+cudaError_t LaunchFusedCohortInit(const UmmaLaunchParams& p,
+                                const FusedCohortScratch& s,
+                                cudaStream_t stream);
+// Run after all contributions finish, before reusing scratch. Applies scale
+// exactly once; never reads scratch for dead rows or contributor-free tiles.
+cudaError_t LaunchFusedCohortFinalize(const UmmaLaunchParams& p,
+                                    const FusedCohortScratch& s,
+                                    int b, int hk, cudaStream_t stream);
+
+}  // namespace xattn::ops::flash_sca_native::umma

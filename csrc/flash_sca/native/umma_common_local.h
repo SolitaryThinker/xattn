@@ -117,7 +117,7 @@ __device__ __forceinline__ bool MbarTryWait(uint32_t mbar, uint32_t phase) {
 #if XATTN_UMMA_DEVICE_ASM
   uint32_t ok;
   asm volatile("{\n\t.reg .pred P;\n\t"
-               "mbarrier.try_wait.parity.shared::cta.b64 P, [%1], %2;\n\t"
+               "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 P, [%1], %2;\n\t"
                "selp.b32 %0, 1, 0, P;\n\t}\n"
                : "=r"(ok)
                : "r"(mbar), "r"(phase)
@@ -139,7 +139,7 @@ __device__ __forceinline__ void MbarWait(uint32_t mbar, uint32_t phase) {
       "{\n\t"
       ".reg .pred P;\n\t"
       "LAB_MBAR_WAIT_%=:\n\t"
-      "mbarrier.try_wait.parity.shared::cta.b64 P, [%0], %1;\n\t"
+      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 P, [%0], %1;\n\t"
       "@!P bra.uni LAB_MBAR_WAIT_%=;\n\t"
       "}\n"
       :: "r"(mbar), "r"(phase)

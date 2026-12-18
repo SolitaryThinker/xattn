@@ -153,6 +153,15 @@
 #include <vector>
 
 #include "flash_sca/native/bwd_pipe_host.h"
+#include "flash_sca/native/fused_cohort.h"
+#ifndef XATTN_FUSED_COHORT
+#define XATTN_FUSED_COHORT 1
+#endif
+#ifndef SCA_H6_COHORT_SLOTS
+// Preserve the measured H14 OFF control; H36/H39 uses four half-sized FP16 cohorts.
+#define SCA_H6_COHORT_SLOTS (SCA_H36_FP16_DQ ? 4 : 2)
+#endif
+static_assert(SCA_H6_COHORT_SLOTS >= 1 && SCA_H6_COHORT_SLOTS <= 4);
 #include "flash_sca/native/dispatch_tag.cuh"
 #include "flash_sca/native/params.h"
 #include "flash_sca/native/registration.h"
@@ -174,9 +183,16 @@ namespace {
 
 std::atomic<int64_t> g_forward_launches{0};
 std::atomic<int64_t> g_backward_launches{0};
+std::atomic<int64_t> g_fused_cohort_launches{0};
 // One sequence number per Backward() entry, from 1, in entry order over every host thread
 // of the process. It is the stamp that ties a published record to the call that made it.
 std::atomic<int64_t> g_backward_calls{0};
+
+bool FusedCohortEnabled() {
+  const char* v = std::getenv("XATTN_SCA_BWD_FUSED_COHORT");
+  if (v == nullptr || *v == '\0') return true;
+  return std::strcmp(v, "0") != 0;
+}
 
 // The diagnostic record of one backward call, not a synchronization or completion
 // guarantee. Backward() fills the calling thread's working copy (g_last_backward below)
@@ -1371,11 +1387,19 @@ struct CachedBwdSync {
   int fork_dev = -1;
   cudaEvent_t start = nullptr;
   cudaEvent_t meta_done = nullptr;
+  cudaEvent_t dq_done = nullptr;
+  cudaEvent_t aux_done[2] = {nullptr, nullptr};
   cudaStream_t meta_stream = nullptr;
   cudaStream_t dq_stream = nullptr;
+  cudaStream_t aux_streams[2] = {nullptr, nullptr};
   ~CachedBwdSync() {
     if (start) (void)cudaEventDestroy(start);
     if (meta_done) (void)cudaEventDestroy(meta_done);
+    if (dq_done) (void)cudaEventDestroy(dq_done);
+    for (int i = 0; i < 2; ++i) {
+      if (aux_done[i]) (void)cudaEventDestroy(aux_done[i]);
+      if (aux_streams[i]) (void)cudaStreamDestroy(aux_streams[i]);
+    }
     if (meta_stream) (void)cudaStreamDestroy(meta_stream);
     if (dq_stream) (void)cudaStreamDestroy(dq_stream);
   }
@@ -1388,16 +1412,29 @@ struct CachedBwdSync {
   }
   void Ensure(int device) {
     EnsureFork(device);
-    if (dev == device && start != nullptr && meta_done != nullptr && meta_stream != nullptr) {
+    if (dev == device && start != nullptr && meta_done != nullptr && dq_done != nullptr &&
+        meta_stream != nullptr && aux_streams[0] != nullptr) {
       return;
     }
     if (start) (void)cudaEventDestroy(start);
     if (meta_done) (void)cudaEventDestroy(meta_done);
+    if (dq_done) (void)cudaEventDestroy(dq_done);
+    for (int i = 0; i < 2; ++i) {
+      if (aux_done[i]) (void)cudaEventDestroy(aux_done[i]);
+      if (aux_streams[i]) (void)cudaStreamDestroy(aux_streams[i]);
+      aux_done[i] = nullptr;
+      aux_streams[i] = nullptr;
+    }
     if (meta_stream) (void)cudaStreamDestroy(meta_stream);
-    start = meta_done = nullptr;
+    start = meta_done = dq_done = nullptr;
     meta_stream = nullptr;
     C10_CUDA_CHECK(cudaEventCreateWithFlags(&start, cudaEventDisableTiming));
     C10_CUDA_CHECK(cudaEventCreateWithFlags(&meta_done, cudaEventDisableTiming));
+    C10_CUDA_CHECK(cudaEventCreateWithFlags(&dq_done, cudaEventDisableTiming));
+    for (int i = 0; i < 2; ++i) {
+      C10_CUDA_CHECK(cudaStreamCreateWithFlags(&aux_streams[i], cudaStreamNonBlocking));
+      C10_CUDA_CHECK(cudaEventCreateWithFlags(&aux_done[i], cudaEventDisableTiming));
+    }
     int least_prio = 0, greatest_prio = 0;
     C10_CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio));
     C10_CUDA_CHECK(cudaStreamCreateWithPriority(&meta_stream, cudaStreamNonBlocking, greatest_prio));
@@ -1669,6 +1706,178 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
     g_backward_launches.fetch_add(1, std::memory_order_relaxed);
     return {dq, dk, dv, dprev_k, dprev_v};
   }
+
+#if XATTN_FUSED_COHORT
+  // Magi PR85 (afbd9b53): H39 default-ON per-tile FP16 dQ scaling (4 concurrent cohorts),
+  // vectorized H36Finalize/Scan, 5-MMA striped pp4x16k + late-acquire fused SCA backward
+  // (BF16, D=Dv=128, GQA group=6, explicit row bounds, lengths % 128 == 0, non-FP32 KV grads).
+  if (arm != BackwardArm::kSplit && FusedCohortEnabled() &&
+      umma::CanLaunchFusedCohort(umma.launch)) {
+    const int64_t nqt_f = (p.q_length + 127) / 128;
+    const int64_t nkt_f = (p.total_length + 127) / 128;
+    // Shape-only adaptive dispatch; never inspect device row bounds on the host.
+    int selected_stripes = SCA_H6_STRIPES;
+    int selected_slots = SCA_H6_COHORT_SLOTS;
+#if SCA_H14_ADAPTIVE && !SCA_H14_PERSIST
+    const char* adaptive_env = std::getenv("XATTN_H14_ADAPTIVE");
+    const bool adaptive = !adaptive_env || std::atoi(adaptive_env) != 0;
+    if (adaptive) {
+      int sms = 0;
+      C10_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+      if (p.batch <= 3 && p.prev_length == 0 && nkt_f < sms) {
+        selected_stripes = 1;
+        selected_slots = 3;
+      }
+      const char* forced_s = std::getenv("XATTN_H14_STRIPES");
+      const char* forced_slots = std::getenv("XATTN_H14_SLOTS");
+      if (forced_s) {
+        int s = std::atoi(forced_s);
+        if (s == 1 || s == 2 || s == SCA_H6_STRIPES) selected_stripes = s;
+      }
+      if (forced_slots) {
+        int s = std::atoi(forced_slots);
+        if (s >= 1 && s <= 4) selected_slots = s;
+      }
+    }
+#endif
+    const int64_t dq_floats = nqt_f * p.group * 128 * 128 * selected_stripes;
+    const int64_t pair_ints = p.batch * nkt_f * nqt_f;
+    const int64_t turn_ints = nqt_f * p.group * selected_stripes;
+    const int64_t range_ints = p.batch * nkt_f * 2 + (SCA_H6_SKIP_CLEAR ? p.batch * nqt_f : 0);
+    const int64_t existing_bytes =
+        (bwd_meta.defined() ? bwd_meta.numel() * 4 : 0) +
+        (given_delta ? 0 : p.batch * p.query_heads * p.q_length * 4) + 65536;
+    constexpr int64_t dq_element_bytes = SCA_H36_FP16_DQ ? 2 : 4;
+    const int64_t h36_partial_ints =
+        SCA_H36_FP16_DQ ? (p.batch * p.kv_heads * SCA_H39_KV_PARTS * 2) : 0;
+    const int64_t h36_scale_floats =
+        SCA_H36_FP16_DQ ? (p.batch * nqt_f * p.query_heads * 2) : 0;
+    const int64_t h36_bytes = (h36_partial_ints + h36_scale_floats) * 4;
+    const int64_t slot_bytes = dq_floats * dq_element_bytes + (turn_ints + 1) * 4;
+    // Account for all shared metadata, Delta and alignment slack before sizing
+    // concurrent cohorts. The 205 MiB target is soft; 256 MiB is the hard cap.
+    constexpr int64_t hard_cap = 268435456LL;
+    const int64_t fixed_bytes = existing_bytes + (pair_ints + range_ints) * 4 + h36_bytes;
+    const int64_t max_slots = fixed_bytes < hard_cap ? (hard_cap - fixed_bytes) / slot_bytes : 0;
+    if (max_slots >= 1) {
+      int slots = static_cast<int>(std::min<int64_t>(selected_slots, max_slots));
+      const int64_t cohort_cap = 205LL * 1024 * 1024;
+      while (slots > 1 && fixed_bytes + slots * slot_bytes > cohort_cap) {
+        --slots;
+      }
+      const int64_t fused_bytes = slot_bytes * slots + (pair_ints + range_ints) * 4 + h36_bytes;
+      if (fused_bytes + existing_bytes <= hard_cap) {
+        auto dq_acc = EmptyCuda({dq_floats * slots * dq_element_bytes + 65536},
+                                at::kByte, q.device());
+        const uintptr_t dq_raw = reinterpret_cast<uintptr_t>(dq_acc.data_ptr<uint8_t>());
+        float* dq_aligned = reinterpret_cast<float*>((dq_raw + 65535u) & ~uintptr_t(65535u));
+#if SCA_H36_FP16_DQ
+        auto h36_meta = EmptyCuda({h36_partial_ints + h36_scale_floats}, at::kInt, q.device());
+#endif
+        auto fused_meta = EmptyCuda({pair_ints + range_ints + slots * (turn_ints + 1)},
+                                    at::kInt, q.device());
+        int32_t* fm = fused_meta.data_ptr<int32_t>();
+        umma::FusedCohortScratch fs{
+            dq_aligned,
+            fm,
+            fm + pair_ints + range_ints,
+            reinterpret_cast<unsigned*>(fm + pair_ints + range_ints + turn_ints),
+            static_cast<int>(nqt_f),
+            static_cast<int>(nkt_f),
+            fm + pair_ints};
+        fs.stripes = selected_stripes;
+#if SCA_H36_FP16_DQ
+        fs.h36_partials = reinterpret_cast<unsigned*>(h36_meta.data_ptr<int32_t>());
+        fs.h36_scales = reinterpret_cast<float*>(fs.h36_partials + h36_partial_ints);
+#endif
+        CachedBwdSync& overlap = BwdSyncRef();
+        const bool need_delta = !given_delta;
+        const bool need_sync = (slots > 1) || need_delta || (SCA_H36_FP16_DQ != 0);
+        if (need_sync) overlap.Ensure(dev);
+        if (need_delta) {
+          // Overlap RowBounds (if bos_mask) + FusedCohortMetadata + H36ScanKv on high-priority
+          // meta_stream with DeltaVectorKernel on stream, then run H36TileScales on stream.
+          C10_CUDA_CHECK(cudaEventRecord(overlap.start, stream));
+          C10_CUDA_CHECK(cudaStreamWaitEvent(overlap.meta_stream, overlap.start, 0));
+          LaunchDeltaOnly(umma.launch.params, stream);
+          if (has_mask) {
+            LaunchRowBoundsMaskInto(mask_c, p.q_length, mask_c.size(1), chunk_size, strict,
+                                    mask_lo_ptr, mask_hi_ptr, overlap.meta_stream);
+          }
+          C10_CUDA_CHECK(umma::LaunchFusedCohortMetadata(umma.launch, fs, overlap.meta_stream));
+#if SCA_H36_FP16_DQ
+          C10_CUDA_CHECK(umma::LaunchH36ScanKv(umma.launch, fs, overlap.meta_stream));
+#endif
+          C10_CUDA_CHECK(cudaEventRecord(overlap.meta_done, overlap.meta_stream));
+          C10_CUDA_CHECK(cudaStreamWaitEvent(stream, overlap.meta_done, 0));
+#if SCA_H36_FP16_DQ
+          C10_CUDA_CHECK(umma::LaunchH36TileScales(umma.launch, fs, stream));
+#endif
+          RecordPhase(Phase::kDelta, Body::kScalar, Body::kScalar, State::kRan);
+        } else {
+          if (has_mask) {
+            // Must materialize row_lo/row_hi before both H36ScanTileAndChoose and BuildPairs.
+            LaunchRowBoundsMaskInto(mask_c, p.q_length, mask_c.size(1), chunk_size, strict,
+                                    mask_lo_ptr, mask_hi_ptr, stream);
+          }
+#if SCA_H36_FP16_DQ
+          // Overlap metadata (BuildPairs+BuildKtRanges) on meta_stream with H36 scale scan on stream.
+          C10_CUDA_CHECK(cudaEventRecord(overlap.start, stream));
+          C10_CUDA_CHECK(cudaStreamWaitEvent(overlap.meta_stream, overlap.start, 0));
+          C10_CUDA_CHECK(umma::LaunchH36Scales(umma.launch, fs, stream));
+          C10_CUDA_CHECK(umma::LaunchFusedCohortMetadata(umma.launch, fs, overlap.meta_stream));
+          C10_CUDA_CHECK(cudaEventRecord(overlap.meta_done, overlap.meta_stream));
+          C10_CUDA_CHECK(cudaStreamWaitEvent(stream, overlap.meta_done, 0));
+#else
+          C10_CUDA_CHECK(umma::LaunchFusedCohortMetadata(umma.launch, fs, stream));
+#endif
+          RecordPhase(Phase::kDelta, Body::kNone, Body::kNone, State::kSkipped);
+        }
+        cudaStream_t slot_streams[4] = {
+            stream, overlap.dq_stream, overlap.aux_streams[0], overlap.aux_streams[1]};
+        if (slots > 1) {
+          C10_CUDA_CHECK(cudaEventRecord(overlap.start, stream));
+          for (int s = 1; s < slots; ++s) {
+            C10_CUDA_CHECK(cudaStreamWaitEvent(slot_streams[s], overlap.start, 0));
+          }
+        }
+        const int total_cohorts = static_cast<int>(p.batch * p.kv_heads);
+        for (int ci = 0; ci < total_cohorts; ++ci) {
+          const int bi = ci / static_cast<int>(p.kv_heads);
+          const int hki = ci % static_cast<int>(p.kv_heads);
+          const int slot = ci % slots;
+          auto work = fs;
+          work.dq = reinterpret_cast<float*>(
+              reinterpret_cast<char*>(fs.dq) + slot * dq_floats * dq_element_bytes);
+          work.turns += slot * (turn_ints + 1);
+          work.counter += slot * (turn_ints + 1);
+          const cudaStream_t target = slot_streams[slot];
+          C10_CUDA_CHECK(umma::LaunchFusedCohortInit(umma.launch, work, target));
+          C10_CUDA_CHECK(umma::LaunchFusedCohort(umma.launch, work, bi, hki, target));
+          C10_CUDA_CHECK(umma::LaunchFusedCohortFinalize(umma.launch, work, bi, hki, target));
+        }
+        if (slots > 1) {
+          C10_CUDA_CHECK(cudaEventRecord(overlap.dq_done, overlap.dq_stream));
+          C10_CUDA_CHECK(cudaStreamWaitEvent(stream, overlap.dq_done, 0));
+          for (int s = 2; s < slots; ++s) {
+            C10_CUDA_CHECK(cudaEventRecord(overlap.aux_done[s - 2], slot_streams[s]));
+            C10_CUDA_CHECK(cudaStreamWaitEvent(stream, overlap.aux_done[s - 2], 0));
+          }
+        }
+        RecordPhase(Phase::kDq, Body::kUmma, Body::kUmma, State::kRan);
+        RecordPhase(Phase::kDk, Body::kUmma, Body::kUmma, State::kRan);
+        RecordPhase(Phase::kDv, Body::kUmma, Body::kUmma, State::kRan);
+        g_last_backward.key_rows = 128;
+        RecordRowBounds(p);
+        g_last_backward.has_accumulator = false;
+        g_last_backward.launched = true;
+        g_fused_cohort_launches.fetch_add(1, std::memory_order_relaxed);
+        g_backward_launches.fetch_add(1, std::memory_order_relaxed);
+        return {dq, dk, dv, dprev_k, dprev_v};
+      }
+    }
+  }
+#endif
 
   at::Tensor dq_accum;
   if (phases.needs_dq_accumulator()) {
@@ -2345,6 +2554,12 @@ void DefineNativeFlashSCAOps(py::module& m) {
            "level-0 default at that bucket while XATTN_SCA_BWD_DQ_PIPE is unset, empty or 1); "
            "never reset, read it by difference across a call. The phase tags record it and "
            "DqKernel alike as umma, so this count is what tells them apart")
+      .def("_flash_sca_native_fused_cohort_launches",
+           [] {
+             return flash_sca_native::g_fused_cohort_launches.load(std::memory_order_relaxed);
+           },
+           "Launches of Magi PR85 (afbd9b53) H39 per-tile FP16 dQ 5-MMA striped fused-cohort "
+           "SCA backward (K2CoreT) enqueued in this process; never reset, read by difference across calls")
       .def("_flash_sca_row_bounds", &RowBoundsFromBos,
            "Row bounds [row_lo, row_hi] (int32 [B, Nq]) of a packed-sequence BOS mask, one "
            "launch; the same values the torch reduction produced",
