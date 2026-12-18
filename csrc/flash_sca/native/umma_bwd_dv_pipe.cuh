@@ -159,7 +159,7 @@ __device__ __forceinline__ bool MbarTestWait(uint32_t mbar, uint32_t phase) {
 // One arrival (release, CTA scope) on a count-kPackThreads barrier.
 __device__ __forceinline__ void MbarArrive(uint32_t mbar) {
 #if XATTN_UMMA_DEVICE_ASM
-  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(mbar) : "memory");
+  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" ::"r"(mbar) : "memory");
 #endif
 }
 

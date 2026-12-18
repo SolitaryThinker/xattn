@@ -630,6 +630,11 @@ NATIVE_SCA_SOURCES = {
     "dispatch": CSRC / "flash_sca" / "native" / "dispatch.cu",
     # Row bounds of a BOS mask in one launch (the route's metadata reduction).
     "row_bounds": CSRC / "flash_sca" / "native" / "row_bounds.cu",
+    # Magi PR85 (afbd9b53): H39 per-tile FP16 dQ scaling, vectorized H36Finalize/Scan, 5-MMA fused SCA bwd.
+    "fused_cohort": [
+        CSRC / "flash_sca" / "native" / "sca_bwd_fused.cu",
+        CSRC / "flash_sca" / "native" / "sca_bwd_fused_meta.cu",
+    ],
     "kernels": sorted(
         (CSRC / "flash_sca" / "native" / "instantiations").glob("*.cu")
     ),
