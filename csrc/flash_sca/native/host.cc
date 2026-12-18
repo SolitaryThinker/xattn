@@ -190,8 +190,12 @@ std::atomic<int64_t> g_backward_calls{0};
 
 bool FusedCohortEnabled() {
   const char* v = std::getenv("XATTN_SCA_BWD_FUSED_COHORT");
-  if (v == nullptr || *v == '\0') return true;
-  return std::strcmp(v, "0") != 0;
+  if (v == nullptr || *v == '\0' || std::strcmp(v, "1") == 0) return true;
+  if (std::strcmp(v, "0") == 0) return false;
+  TORCH_CHECK(false,
+              "XATTN_SCA_BWD_FUSED_COHORT must be unset, empty, '0' or '1'; got '",
+              std::string(v), "'");
+  return true;
 }
 
 // The diagnostic record of one backward call, not a synchronization or completion
@@ -235,6 +239,10 @@ struct BackwardDiagnostic {
   int64_t prev_length = 0;
   bool force_generic = false;
   bool require_native = false;
+  bool fused_cohort = false;
+  bool fused_cohort_fp16_dq = false;
+  int fused_cohort_slots = 0;
+  int fused_cohort_stripes = 0;
   // Owned copy of the XATTN_SCA_BWD_ARM value this call parsed (nullopt = unset);
   // never getenv's pointer, which a later setenv in the process may invalidate.
   std::optional<std::string> raw_arm;
@@ -1413,7 +1421,8 @@ struct CachedBwdSync {
   void Ensure(int device) {
     EnsureFork(device);
     if (dev == device && start != nullptr && meta_done != nullptr && dq_done != nullptr &&
-        meta_stream != nullptr && aux_streams[0] != nullptr) {
+        meta_stream != nullptr && aux_streams[0] != nullptr && aux_streams[1] != nullptr &&
+        aux_done[0] != nullptr && aux_done[1] != nullptr) {
       return;
     }
     if (start) (void)cudaEventDestroy(start);
@@ -1447,6 +1456,51 @@ CachedBwdSync& BwdSyncRef() {
   return sync;
 }
 
+// Joins any forked side streams back onto main_stream before scratch tensors unwind to the
+// caching allocator on exception exit. On the normal path JoinMeta()/JoinSlots() clear the
+// tracked flags with checked CUDA calls, making the destructor a no-op.
+struct FusedStreamJoinGuard {
+  cudaStream_t main_stream = nullptr;
+  cudaStream_t meta_stream = nullptr;
+  cudaEvent_t meta_done = nullptr;
+  bool meta_forked = false;
+  cudaStream_t slot_streams[3] = {nullptr, nullptr, nullptr};
+  cudaEvent_t slot_done[3] = {nullptr, nullptr, nullptr};
+  uint8_t slot_forked_mask = 0;
+
+  void JoinMeta() {
+    if (!meta_forked) return;
+    C10_CUDA_CHECK(cudaEventRecord(meta_done, meta_stream));
+    C10_CUDA_CHECK(cudaStreamWaitEvent(main_stream, meta_done, 0));
+    meta_forked = false;
+  }
+
+  void JoinSlots() {
+    for (int i = 0; i < 3; ++i) {
+      if (!(slot_forked_mask & (1u << i))) continue;
+      C10_CUDA_CHECK(cudaEventRecord(slot_done[i], slot_streams[i]));
+      C10_CUDA_CHECK(cudaStreamWaitEvent(main_stream, slot_done[i], 0));
+      slot_forked_mask &= static_cast<uint8_t>(~(1u << i));
+    }
+  }
+
+  ~FusedStreamJoinGuard() noexcept {
+    if (meta_forked) {
+      if (cudaEventRecord(meta_done, meta_stream) == cudaSuccess) {
+        (void)cudaStreamWaitEvent(main_stream, meta_done, 0);
+      }
+      meta_forked = false;
+    }
+    for (int i = 0; i < 3; ++i) {
+      if (!(slot_forked_mask & (1u << i))) continue;
+      if (cudaEventRecord(slot_done[i], slot_streams[i]) == cudaSuccess) {
+        (void)cudaStreamWaitEvent(main_stream, slot_done[i], 0);
+      }
+    }
+    slot_forked_mask = 0;
+  }
+};
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> Backward(
     const at::Tensor& dy, const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
     const OptionalTensor& prev_k, const OptionalTensor& prev_v, const at::Tensor& saved,
@@ -1474,6 +1528,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
   TORCH_CHECK(umma::dqpipe::ParseDqPipeArm(dq_pipe_value) != umma::dqpipe::DqPipeArm::kInvalid,
               "XATTN_SCA_BWD_DQ_PIPE must be unset, empty, '0' or '1'; got '",
               std::string(dq_pipe_value != nullptr ? dq_pipe_value : ""), "'");
+  const bool fused_cohort_enabled = FusedCohortEnabled();
   c10::cuda::CUDAGuard guard(q.device());
   const int dev = static_cast<int>(q.get_device());
   if (visibility_plan != nullptr) {
@@ -1708,11 +1763,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
   }
 
 #if XATTN_FUSED_COHORT
-  // Magi PR85 (afbd9b53): H39 default-ON per-tile FP16 dQ scaling (4 concurrent cohorts),
+  // H39 default-ON per-tile FP16 dQ scaling (up to 4 concurrent cohorts),
   // vectorized H36Finalize/Scan, 5-MMA striped pp4x16k + late-acquire fused SCA backward
   // (BF16, D=Dv=128, GQA group=6, explicit row bounds, lengths % 128 == 0, non-FP32 KV grads).
-  if (arm != BackwardArm::kSplit && FusedCohortEnabled() &&
+  if (arm != BackwardArm::kSplit && fused_cohort_enabled &&
       umma::CanLaunchFusedCohort(umma.launch)) {
+    TORCH_CHECK(dy_c.is_contiguous(),
+                "native FlashSCA fused cohort requires contiguous dy");
     const int64_t nqt_f = (p.q_length + 127) / 128;
     const int64_t nkt_f = (p.total_length + 127) / 128;
     // Shape-only adaptive dispatch; never inspect device row bounds on the host.
@@ -1760,7 +1817,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
     const int64_t fixed_bytes = existing_bytes + (pair_ints + range_ints) * 4 + h36_bytes;
     const int64_t max_slots = fixed_bytes < hard_cap ? (hard_cap - fixed_bytes) / slot_bytes : 0;
     if (max_slots >= 1) {
-      int slots = static_cast<int>(std::min<int64_t>(selected_slots, max_slots));
+      const int total_cohorts = static_cast<int>(p.batch * p.kv_heads);
+      int slots = static_cast<int>(
+          std::min<int64_t>(std::min<int64_t>(selected_slots, max_slots), total_cohorts));
       const int64_t cohort_cap = 205LL * 1024 * 1024;
       while (slots > 1 && fixed_bytes + slots * slot_bytes > cohort_cap) {
         --slots;
@@ -1793,12 +1852,26 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
         CachedBwdSync& overlap = BwdSyncRef();
         const bool need_delta = !given_delta;
         const bool need_sync = (slots > 1) || need_delta || (SCA_H36_FP16_DQ != 0);
-        if (need_sync) overlap.Ensure(dev);
+        // Declared after scratch tensors so unwind joins side streams BEFORE scratch frees.
+        FusedStreamJoinGuard stream_guard;
+        stream_guard.main_stream = stream;
+        if (need_sync) {
+          overlap.Ensure(dev);
+          stream_guard.meta_stream = overlap.meta_stream;
+          stream_guard.meta_done = overlap.meta_done;
+          stream_guard.slot_streams[0] = overlap.dq_stream;
+          stream_guard.slot_done[0] = overlap.dq_done;
+          stream_guard.slot_streams[1] = overlap.aux_streams[0];
+          stream_guard.slot_done[1] = overlap.aux_done[0];
+          stream_guard.slot_streams[2] = overlap.aux_streams[1];
+          stream_guard.slot_done[2] = overlap.aux_done[1];
+        }
         if (need_delta) {
           // Overlap RowBounds (if bos_mask) + FusedCohortMetadata + H36ScanKv on high-priority
           // meta_stream with DeltaVectorKernel on stream, then run H36TileScales on stream.
           C10_CUDA_CHECK(cudaEventRecord(overlap.start, stream));
           C10_CUDA_CHECK(cudaStreamWaitEvent(overlap.meta_stream, overlap.start, 0));
+          stream_guard.meta_forked = true;
           LaunchDeltaOnly(umma.launch.params, stream);
           if (has_mask) {
             LaunchRowBoundsMaskInto(mask_c, p.q_length, mask_c.size(1), chunk_size, strict,
@@ -1808,8 +1881,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
 #if SCA_H36_FP16_DQ
           C10_CUDA_CHECK(umma::LaunchH36ScanKv(umma.launch, fs, overlap.meta_stream));
 #endif
-          C10_CUDA_CHECK(cudaEventRecord(overlap.meta_done, overlap.meta_stream));
-          C10_CUDA_CHECK(cudaStreamWaitEvent(stream, overlap.meta_done, 0));
+          stream_guard.JoinMeta();
 #if SCA_H36_FP16_DQ
           C10_CUDA_CHECK(umma::LaunchH36TileScales(umma.launch, fs, stream));
 #endif
@@ -1824,10 +1896,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
           // Overlap metadata (BuildPairs+BuildKtRanges) on meta_stream with H36 scale scan on stream.
           C10_CUDA_CHECK(cudaEventRecord(overlap.start, stream));
           C10_CUDA_CHECK(cudaStreamWaitEvent(overlap.meta_stream, overlap.start, 0));
+          stream_guard.meta_forked = true;
           C10_CUDA_CHECK(umma::LaunchH36Scales(umma.launch, fs, stream));
           C10_CUDA_CHECK(umma::LaunchFusedCohortMetadata(umma.launch, fs, overlap.meta_stream));
-          C10_CUDA_CHECK(cudaEventRecord(overlap.meta_done, overlap.meta_stream));
-          C10_CUDA_CHECK(cudaStreamWaitEvent(stream, overlap.meta_done, 0));
+          stream_guard.JoinMeta();
 #else
           C10_CUDA_CHECK(umma::LaunchFusedCohortMetadata(umma.launch, fs, stream));
 #endif
@@ -1839,9 +1911,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
           C10_CUDA_CHECK(cudaEventRecord(overlap.start, stream));
           for (int s = 1; s < slots; ++s) {
             C10_CUDA_CHECK(cudaStreamWaitEvent(slot_streams[s], overlap.start, 0));
+            stream_guard.slot_forked_mask |= static_cast<uint8_t>(1u << (s - 1));
           }
         }
-        const int total_cohorts = static_cast<int>(p.batch * p.kv_heads);
         for (int ci = 0; ci < total_cohorts; ++ci) {
           const int bi = ci / static_cast<int>(p.kv_heads);
           const int hki = ci % static_cast<int>(p.kv_heads);
@@ -1856,18 +1928,15 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
           C10_CUDA_CHECK(umma::LaunchFusedCohort(umma.launch, work, bi, hki, target));
           C10_CUDA_CHECK(umma::LaunchFusedCohortFinalize(umma.launch, work, bi, hki, target));
         }
-        if (slots > 1) {
-          C10_CUDA_CHECK(cudaEventRecord(overlap.dq_done, overlap.dq_stream));
-          C10_CUDA_CHECK(cudaStreamWaitEvent(stream, overlap.dq_done, 0));
-          for (int s = 2; s < slots; ++s) {
-            C10_CUDA_CHECK(cudaEventRecord(overlap.aux_done[s - 2], slot_streams[s]));
-            C10_CUDA_CHECK(cudaStreamWaitEvent(stream, overlap.aux_done[s - 2], 0));
-          }
-        }
+        stream_guard.JoinSlots();
         RecordPhase(Phase::kDq, Body::kUmma, Body::kUmma, State::kRan);
         RecordPhase(Phase::kDk, Body::kUmma, Body::kUmma, State::kRan);
         RecordPhase(Phase::kDv, Body::kUmma, Body::kUmma, State::kRan);
         g_last_backward.key_rows = 128;
+        g_last_backward.fused_cohort = true;
+        g_last_backward.fused_cohort_fp16_dq = (SCA_H36_FP16_DQ != 0);
+        g_last_backward.fused_cohort_slots = slots;
+        g_last_backward.fused_cohort_stripes = selected_stripes;
         RecordRowBounds(p);
         g_last_backward.has_accumulator = false;
         g_last_backward.launched = true;
@@ -1877,6 +1946,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
       }
     }
   }
+#else
+  (void)fused_cohort_enabled;
 #endif
 
   at::Tensor dq_accum;
@@ -2248,9 +2319,16 @@ py::dict LastBackwardPreparation() {
                     d.require_native ? "require_native" :
                     p.arm == BackwardArm::kSplit ? "split" : "auto";
   out["deterministic"] = p.deterministic;
-  out["family"] = p.plan.family == umma::BackwardFamily::kFusedAtomicDq ? "fused_atomic_dq" :
-                   p.plan.family == umma::BackwardFamily::kFusedKey ? "fused_key" : "split";
-  out["dq_mode"] = p.plan.dq_mode == umma::DqWriteMode::kDirect ? "direct" : "atomic";
+  out["family"] = d.fused_cohort
+                      ? (d.fused_cohort_fp16_dq ? "fused_cohort_fp16_dq" : "fused_cohort")
+                      : (p.plan.family == umma::BackwardFamily::kFusedAtomicDq ? "fused_atomic_dq" :
+                         p.plan.family == umma::BackwardFamily::kFusedKey ? "fused_key" : "split");
+  out["dq_mode"] = d.fused_cohort
+                       ? (d.fused_cohort_fp16_dq ? "fused_cohort_fp16" : "fused_cohort_fp32")
+                       : (p.plan.dq_mode == umma::DqWriteMode::kDirect ? "direct" : "atomic");
+  out["fused_cohort"] = d.fused_cohort;
+  out["fused_cohort_slots"] = d.fused_cohort_slots;
+  out["fused_cohort_stripes"] = d.fused_cohort_stripes;
   out["generic_mask"] = p.generic_stages;
   // Structural policy, not observed zero coverage: this mount never initializes
   // dPrev separately. Only whole-plane key producers may be selected.
