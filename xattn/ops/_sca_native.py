@@ -114,10 +114,9 @@ def launch_counts():
     return tuple(ops._flash_sca_native_launch_counts())
 
 
-# Rows up to this many keys take the mask-side metadata route (the extension's per-chunk segment
-# table is sized by the row length); above it the cumsum and the ids route below are used. Both
-# routes compute the same integers, so the switch changes the cost only.
-_MASK_MAX_KEYS = 131072
+# Rows up to this many keys take the mask-side metadata route (LaunchRowBoundsFromBos uses O(1)
+# static shared memory and int32 key indices); above it the cumsum and ids route below are used.
+_MASK_MAX_KEYS = 1048576
 
 
 @dataclass(frozen=True)

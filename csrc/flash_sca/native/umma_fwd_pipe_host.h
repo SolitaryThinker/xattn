@@ -109,6 +109,11 @@ inline std::atomic<int64_t>& PipeLaunchCount() {
   return count;
 }
 
+inline std::atomic<int64_t>& Pair2LaunchCount() {
+  static std::atomic<int64_t> count{0};
+  return count;
+}
+
 inline std::atomic<int64_t>& LeafLaunchCount() {
   static std::atomic<int64_t> count{0};
   return count;

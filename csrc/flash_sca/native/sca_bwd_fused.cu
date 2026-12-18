@@ -16,7 +16,7 @@ static_assert(SCA_H6_CORE_CTAS >= 0);
 #endif
 
 namespace xattn::ops::flash_sca_native::umma {
-bool CanLaunchFusedCohort(const UmmaLaunchParams& lp) {
+bool CanLaunchFusedCohort(const UmmaLaunchParams& lp, bool allow_analytic) {
   const Params& p=lp.params;
 #if SCA_H36_FP16_DQ && (SCA_H14_PERSIST || !SCA_H11_K2)
   // H36 currently supports only the nonpersistent K2 core. Use split FP32.
@@ -26,26 +26,33 @@ bool CanLaunchFusedCohort(const UmmaLaunchParams& lp) {
   const int64_t nqt = (p.q_length + 127) / 128;
   const int64_t nkt = (p.total_length + 127) / 128;
   const int64_t persist_slots = SCA_H14_PERSIST ? SCA_H14_SLOTS : 1;
-  const int64_t dq_bytes = nqt * p.group * 16384LL * (SCA_H36_FP16_DQ ? 2LL : 4LL) * SCA_H6_STRIPES * persist_slots;
+  const int64_t min_stripes =
+      ((SCA_H14_ADAPTIVE || SCA_H36_RUNTIME_STRIPES) && !SCA_H14_PERSIST) ? 1LL : int64_t(SCA_H6_STRIPES);
+  const int64_t dq_bytes = nqt * p.group * 16384LL * (SCA_H36_FP16_DQ ? 2LL : 4LL) * min_stripes * persist_slots;
   const int64_t delta_bytes = (p.delta_source == DeltaSource::kCompute)
       ? (p.batch * p.query_heads * p.q_length * 4LL) : 0LL;
+  const int64_t analytic_bytes = (allow_analytic && !p.row_lo && !p.row_hi)
+      ? (p.batch * p.q_length * 8LL + 1024LL) : 0LL;
   const int64_t meta_bytes = (p.batch * nkt * nqt + p.batch * nkt * 2 + p.batch * nqt * 2 +
-      nqt * p.group * (SCA_H6_STRIPES + 2) * persist_slots + 256) * 4LL + 65536LL;
+      nqt * p.group * (min_stripes + 2) * persist_slots + 256) * 4LL + 65536LL;
   const int64_t h36_bytes = SCA_H36_FP16_DQ
       ? (p.batch * p.kv_heads * SCA_H39_KV_PARTS * 2 + p.batch * nqt * p.query_heads * 2) * 4LL : 0LL;
-  // Include ~8 MiB safety margin for base bwd_meta buffers.
-  const int64_t cap_bytes = 260LL * 1024 * 1024;
+  // 512 MiB cap accommodates 131K context across G=3..6 on 288 GiB B300 (with Stripes=1 fallback above).
+  const int64_t cap_bytes = 512LL * 1024 * 1024;
+  const bool has_explicit_bounds =
+      p.row_lo && p.row_hi &&
+      (reinterpret_cast<uintptr_t>(p.row_lo) & 15u) == 0u &&
+      (reinterpret_cast<uintptr_t>(p.row_hi) & 15u) == 0u;
+  const bool has_analytic_bounds = allow_analytic && !p.row_lo && !p.row_hi;
   return p.element==Element::kBFloat16 && p.qk_dim==128 && p.value_dim==128 &&
       p.batch>0 && p.batch<=65535 &&
       (!SCA_H36_FP16_DQ || p.query_heads<=256) &&
-      p.group==6 && p.q_length>0 && p.k_length>0 && p.prev_length>=0 &&
+      p.group>=1 && p.group<=64 && p.q_length>0 && p.k_length>0 && p.prev_length>=0 &&
       nkt <= (48 * 1024 / int(sizeof(int)) - 256) &&
-      (dq_bytes + delta_bytes + meta_bytes + h36_bytes <= cap_bytes) &&
+      (dq_bytes + delta_bytes + analytic_bytes + meta_bytes + h36_bytes <= cap_bytes) &&
       p.q_length%128==0 && p.k_length%128==0 && p.prev_length%128==0 &&
       p.total_length==p.prev_length+p.k_length && !lp.maps.packed_kv &&
-      p.row_lo && p.row_hi &&
-      (reinterpret_cast<uintptr_t>(p.row_lo) & 15u) == 0u &&
-      (reinterpret_cast<uintptr_t>(p.row_hi) & 15u) == 0u &&
+      (has_explicit_bounds || has_analytic_bounds) &&
       !p.q_segment && !p.k_segment &&
       !p.key_grads_fp32 && p.lse_in && p.delta && p.dq && p.dk && p.dv &&
       (!p.prev_length || (p.dprev_k && p.dprev_v));
@@ -66,7 +73,7 @@ cudaError_t LaunchFusedCohort(const UmmaLaunchParams& lp,const FusedCohortScratc
     e=cudaDeviceGetAttribute(&sms,cudaDevAttrMultiProcessorCount,dev);
     if(e!=cudaSuccess) return e;
 #if SCA_H11_K2
-#if SCA_H14_ADAPTIVE && !SCA_H14_PERSIST
+#if (SCA_H14_ADAPTIVE || SCA_H36_RUNTIME_STRIPES) && !SCA_H14_PERSIST
     e=cudaFuncSetAttribute(fused_cohort::K2CoreT<1>,cudaFuncAttributeMaxDynamicSharedMemorySize,
                            fused_cohort::K2Plan::Bytes);
     if(e!=cudaSuccess) return e;
@@ -90,7 +97,7 @@ cudaError_t LaunchFusedCohort(const UmmaLaunchParams& lp,const FusedCohortScratc
   if constexpr (SCA_H6_CORE_CTAS > 0)
     grid = grid < SCA_H6_CORE_CTAS ? grid : SCA_H6_CORE_CTAS;
 #if SCA_H11_K2
-#if SCA_H14_ADAPTIVE && !SCA_H14_PERSIST
+#if (SCA_H14_ADAPTIVE || SCA_H36_RUNTIME_STRIPES) && !SCA_H14_PERSIST
   if (sc.stripes == 1)
     fused_cohort::K2CoreT<1><<<grid,512,fused_cohort::K2Plan::Bytes,stream>>>(lp,sc,b,hk);
   else if (sc.stripes == 2)

@@ -1525,10 +1525,18 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
   // XATTN_SCA_BWD_DQ_PIPE (bwd_pipe_host.h), read on every call: a value that names no arm is
   // refused here, before anything is allocated. The (256,256) dQ launch reads it again.
   const char* const dq_pipe_value = umma::dqpipe::DqPipeArmValue();
-  TORCH_CHECK(umma::dqpipe::ParseDqPipeArm(dq_pipe_value) != umma::dqpipe::DqPipeArm::kInvalid,
+  const auto dq_pipe_arm = umma::dqpipe::ParseDqPipeArm(dq_pipe_value);
+  TORCH_CHECK(dq_pipe_arm != umma::dqpipe::DqPipeArm::kInvalid,
               "XATTN_SCA_BWD_DQ_PIPE must be unset, empty, '0' or '1'; got '",
               std::string(dq_pipe_value != nullptr ? dq_pipe_value : ""), "'");
-  const bool fused_cohort_enabled = FusedCohortEnabled();
+  const bool fc_env_enabled = FusedCohortEnabled();
+  const char* const fc_env = std::getenv("XATTN_SCA_BWD_FUSED_COHORT");
+  const bool fc_explicit_on = (fc_env != nullptr && std::strcmp(fc_env, "1") == 0);
+  const char* const key_arm_env = std::getenv("XATTN_SCA_BWD_KEY_ARM");
+  const bool explicit_leaf_arm =
+      (dq_pipe_arm == umma::dqpipe::DqPipeArm::kOff) ||
+      (key_arm_env != nullptr && key_arm_env[0] != '\0');
+  const bool fused_cohort_enabled = fc_env_enabled && (fc_explicit_on || !explicit_leaf_arm);
   c10::cuda::CUDAGuard guard(q.device());
   const int dev = static_cast<int>(q.get_device());
   if (visibility_plan != nullptr) {
@@ -1765,9 +1773,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
 #if XATTN_FUSED_COHORT
   // H39 default-ON per-tile FP16 dQ scaling (up to 4 concurrent cohorts),
   // vectorized H36Finalize/Scan, 5-MMA striped pp4x16k + late-acquire fused SCA backward
-  // (BF16, D=Dv=128, GQA group=6, explicit row bounds, lengths % 128 == 0, non-FP32 KV grads).
+  // (BF16, D=Dv=128, GQA group 1..64, explicit or analytic row bounds, lengths % 128 == 0,
+  // non-FP32 KV grads).
+  const bool need_analytic_bounds =
+      (visibility_plan == nullptr && !has_mask && p.row_lo == nullptr && p.row_hi == nullptr &&
+       !p.q_segment && !p.k_segment);
   if (arm != BackwardArm::kSplit && fused_cohort_enabled &&
-      umma::CanLaunchFusedCohort(umma.launch)) {
+      umma::CanLaunchFusedCohort(umma.launch, need_analytic_bounds)) {
     TORCH_CHECK(dy_c.is_contiguous(),
                 "native FlashSCA fused cohort requires contiguous dy");
     const int64_t nqt_f = (p.q_length + 127) / 128;
@@ -1796,36 +1808,74 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
         if (s >= 1 && s <= 4) selected_slots = s;
       }
     }
+#elif SCA_H36_RUNTIME_STRIPES && !SCA_H14_PERSIST
+    if (const char* forced_s = std::getenv("XATTN_H14_STRIPES")) {
+      int s = std::atoi(forced_s);
+      if (s == 1 || s == 2 || s == SCA_H6_STRIPES) selected_stripes = s;
+    }
+    if (const char* forced_slots = std::getenv("XATTN_H14_SLOTS")) {
+      int s = std::atoi(forced_slots);
+      if (s >= 1 && s <= 4) selected_slots = s;
+    }
 #endif
-    const int64_t dq_floats = nqt_f * p.group * 128 * 128 * selected_stripes;
+    constexpr int64_t kAnalyticAlignInts = 64;
+    const int64_t analytic_span = need_analytic_bounds
+        ? ((p.batch * p.q_length + kAnalyticAlignInts - 1) / kAnalyticAlignInts * kAnalyticAlignInts)
+        : 0;
     const int64_t pair_ints = p.batch * nkt_f * nqt_f;
-    const int64_t turn_ints = nqt_f * p.group * selected_stripes;
     const int64_t range_ints = p.batch * nkt_f * 2 + (SCA_H6_SKIP_CLEAR ? p.batch * nqt_f : 0);
     const int64_t existing_bytes =
         (bwd_meta.defined() ? bwd_meta.numel() * 4 : 0) +
-        (given_delta ? 0 : p.batch * p.query_heads * p.q_length * 4) + 65536;
+        (given_delta ? 0 : p.batch * p.query_heads * p.q_length * 4) +
+        (analytic_span * 2 * 4) + 65536;
     constexpr int64_t dq_element_bytes = SCA_H36_FP16_DQ ? 2 : 4;
     const int64_t h36_partial_ints =
         SCA_H36_FP16_DQ ? (p.batch * p.kv_heads * SCA_H39_KV_PARTS * 2) : 0;
     const int64_t h36_scale_floats =
         SCA_H36_FP16_DQ ? (p.batch * nqt_f * p.query_heads * 2) : 0;
     const int64_t h36_bytes = (h36_partial_ints + h36_scale_floats) * 4;
-    const int64_t slot_bytes = dq_floats * dq_element_bytes + (turn_ints + 1) * 4;
-    // Account for all shared metadata, Delta and alignment slack before sizing
-    // concurrent cohorts. The 205 MiB target is soft; 256 MiB is the hard cap.
-    constexpr int64_t hard_cap = 268435456LL;
+    // Account for all shared metadata, Delta, analytic bounds and alignment slack before sizing
+    // concurrent cohorts. Keep cohort_cap=205 MiB unchanged so 8K/32K/64K 48/8 slot counts stay
+    // bit-exact; 512 MiB hard_cap enables 131K context across G=3..6 with Stripes=1 fallback above.
+    constexpr int64_t hard_cap = 536870912LL;
     const int64_t fixed_bytes = existing_bytes + (pair_ints + range_ints) * 4 + h36_bytes;
-    const int64_t max_slots = fixed_bytes < hard_cap ? (hard_cap - fixed_bytes) / slot_bytes : 0;
+    auto calc_slot = [&](int stripes, int64_t& dq_f, int64_t& t_ints, int64_t& s_bytes) {
+      dq_f = nqt_f * p.group * 128 * 128 * stripes;
+      t_ints = nqt_f * p.group * stripes;
+      s_bytes = dq_f * dq_element_bytes + (t_ints + 1) * 4;
+    };
+    int64_t dq_floats = 0, turn_ints = 0, slot_bytes = 0;
+    calc_slot(selected_stripes, dq_floats, turn_ints, slot_bytes);
+    int64_t max_slots = fixed_bytes < hard_cap ? (hard_cap - fixed_bytes) / slot_bytes : 0;
+#if (SCA_H14_ADAPTIVE || SCA_H36_RUNTIME_STRIPES) && !SCA_H14_PERSIST
+    if (max_slots == 0 && selected_stripes > 1) {
+      selected_stripes = 1;
+      calc_slot(selected_stripes, dq_floats, turn_ints, slot_bytes);
+      max_slots = fixed_bytes < hard_cap ? (hard_cap - fixed_bytes) / slot_bytes : 0;
+    }
+#endif
     if (max_slots >= 1) {
       const int total_cohorts = static_cast<int>(p.batch * p.kv_heads);
       int slots = static_cast<int>(
           std::min<int64_t>(std::min<int64_t>(selected_slots, max_slots), total_cohorts));
-      const int64_t cohort_cap = 205LL * 1024 * 1024;
+      // Keep cohort_cap=205 MiB for <=64K (preserves 48/8 8K/32K/64K bit-exact slot counts),
+      // while allowing 2-slot cohort overlap at 131K for G=3 (~400 MiB <= 440 MiB <= 512 MiB).
+      const int64_t cohort_cap = (nkt_f > 512) ? (440LL * 1024 * 1024) : (205LL * 1024 * 1024);
       while (slots > 1 && fixed_bytes + slots * slot_bytes > cohort_cap) {
         --slots;
       }
       const int64_t fused_bytes = slot_bytes * slots + (pair_ints + range_ints) * 4 + h36_bytes;
       if (fused_bytes + existing_bytes <= hard_cap) {
+        at::Tensor analytic_bounds;
+        int32_t* analytic_lo_ptr = nullptr;
+        int32_t* analytic_hi_ptr = nullptr;
+        if (need_analytic_bounds) {
+          analytic_bounds = EmptyCuda({analytic_span * 2}, at::kInt, q.device());
+          analytic_lo_ptr = analytic_bounds.data_ptr<int32_t>();
+          analytic_hi_ptr = analytic_lo_ptr + analytic_span;
+          umma.launch.params.row_lo = analytic_lo_ptr;
+          umma.launch.params.row_hi = analytic_hi_ptr;
+        }
         auto dq_acc = EmptyCuda({dq_floats * slots * dq_element_bytes + 65536},
                                 at::kByte, q.device());
         const uintptr_t dq_raw = reinterpret_cast<uintptr_t>(dq_acc.data_ptr<uint8_t>());
@@ -1866,9 +1916,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
           stream_guard.slot_streams[2] = overlap.aux_streams[1];
           stream_guard.slot_done[2] = overlap.aux_done[1];
         }
+        const int32_t clamped_chunk =
+            static_cast<int32_t>(std::min<int64_t>(chunk_size, p.total_length + 1));
         if (need_delta) {
-          // Overlap RowBounds (if bos_mask) + FusedCohortMetadata + H36ScanKv on high-priority
-          // meta_stream with DeltaVectorKernel on stream, then run H36TileScales on stream.
+          // Overlap RowBounds (if bos_mask or analytic) + FusedCohortMetadata + H36ScanKv on
+          // high-priority meta_stream with DeltaVectorKernel on stream, then run H36TileScales.
           C10_CUDA_CHECK(cudaEventRecord(overlap.start, stream));
           C10_CUDA_CHECK(cudaStreamWaitEvent(overlap.meta_stream, overlap.start, 0));
           stream_guard.meta_forked = true;
@@ -1876,6 +1928,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
           if (has_mask) {
             LaunchRowBoundsMaskInto(mask_c, p.q_length, mask_c.size(1), chunk_size, strict,
                                     mask_lo_ptr, mask_hi_ptr, overlap.meta_stream);
+          } else if (need_analytic_bounds) {
+            LaunchAnalyticRowBoundsInto(analytic_lo_ptr, analytic_hi_ptr, p.batch, p.total_length,
+                                        p.q_length, p.total_length - p.q_length, clamped_chunk,
+                                        strict, overlap.meta_stream);
           }
           C10_CUDA_CHECK(umma::LaunchFusedCohortMetadata(umma.launch, fs, overlap.meta_stream));
 #if SCA_H36_FP16_DQ
@@ -1891,6 +1947,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
             // Must materialize row_lo/row_hi before both H36ScanTileAndChoose and BuildPairs.
             LaunchRowBoundsMaskInto(mask_c, p.q_length, mask_c.size(1), chunk_size, strict,
                                     mask_lo_ptr, mask_hi_ptr, stream);
+          } else if (need_analytic_bounds) {
+            LaunchAnalyticRowBoundsInto(analytic_lo_ptr, analytic_hi_ptr, p.batch, p.total_length,
+                                        p.q_length, p.total_length - p.q_length, clamped_chunk,
+                                        strict, stream);
           }
 #if SCA_H36_FP16_DQ
           // Overlap metadata (BuildPairs+BuildKtRanges) on meta_stream with H36 scale scan on stream.
@@ -2207,8 +2267,8 @@ void CheckRowBoundsMaskArgs(const at::Tensor& mask, int64_t q_length, int64_t to
   TORCH_CHECK(q_length > 0 && q_length <= total,
               "native FlashSCA row bounds need 0 < q_length <= total; got q_length=", q_length,
               ", total=", total);
-  TORCH_CHECK(total <= kMaskMaxKeys,
-              "native FlashSCA derives row bounds from a BOS mask only up to ", kMaskMaxKeys,
+  TORCH_CHECK(total <= kBosMaskMaxKeys,
+              "native FlashSCA derives row bounds from a BOS mask only up to ", kBosMaskMaxKeys,
               " keys per row; got total=", total);
 }
 
@@ -2603,6 +2663,13 @@ void DefineNativeFlashSCAOps(py::module& m) {
            "_flash_sca_native_fwd_leaf_launches are what tell them apart. A host launch "
            "witness, not device evidence: join its delta with a synchronized, successful "
            "completion of the same call and its numerical result")
+      .def("_flash_sca_native_fwd_pair2_launches",
+           [] {
+             return flash_sca_native::umma::fwdpipe::Pair2LaunchCount().load(
+                 std::memory_order_relaxed);
+           },
+           "Launches of the cta_group::2 Pair2 native forward body (PipeForwardPair2Kernel) "
+           "enqueued in this process; never reset, read by difference across calls")
       .def("_flash_sca_native_fwd_leaf_launches",
            [] {
              return flash_sca_native::umma::fwdpipe::LeafLaunchCount().load(

@@ -835,9 +835,9 @@ bool LaunchUmmaBackwardKvR128PlainT(const UmmaLaunchParams& lp, cudaStream_t str
   const int64_t nkt = (p.total_length + kvpipe::kKeyRows - 1) / kvpipe::kKeyRows;
   if (nkt == 0) return true;  // no work (see LaunchUmmaBackwardDkdv)
   const int64_t total_tiles64 = nkt * p.kv_heads * p.batch;
-  // H12: persistent CTAs claim tiles of kv_ljf_order from lp.kv_counter (zeroed by the worklist
-  // builder every call); grid <= SMs at 1 CTA/SM, and no CTA waits on another.
-  if (lp.kv_ljf_order != nullptr && lp.kv_counter != nullptr && KvR128PersistEnabled()) {
+  // H12: persistent CTAs claim tiles from lp.kv_counter (zeroed by the worklist builder every
+  // call), using kv_ljf_order when available and direct (kt, hk, b) decode for larger batches.
+  if (lp.kv_counter != nullptr && total_tiles64 <= INT_MAX && KvR128PersistEnabled()) {
     static int cached_sms_dev = -1;
     static int cached_sms = 0;
     if (device != cached_sms_dev) {
