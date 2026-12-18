@@ -2,6 +2,7 @@
 #ifndef XATTN_FUSED_AOS4
 #define XATTN_FUSED_AOS4 1
 #endif
+static_assert(XATTN_FUSED_AOS4 == 0 || XATTN_FUSED_AOS4 == 1);
 
 #include "flash_sca/native/umma_params.h"
 // H39 rev 1: Per-(b,hk,qt,gh) query-tile power-of-two scaling eliminates cross-head, cross-batch,
@@ -10,17 +11,11 @@
 #define SCA_H36_FP16_DQ 1
 #endif
 static_assert(SCA_H36_FP16_DQ == 0 || SCA_H36_FP16_DQ == 1);
-#ifndef SCA_H36_SCAN_VEC
-#define SCA_H36_SCAN_VEC 1
-#endif
-#ifndef SCA_H36_SCAN_CTAS
-#define SCA_H36_SCAN_CTAS 592
-#endif
+static_assert(!SCA_H36_FP16_DQ || XATTN_FUSED_AOS4,
+              "SCA_H36_FP16_DQ requires XATTN_FUSED_AOS4=1");
 #ifndef SCA_H39_KV_PARTS
 #define SCA_H39_KV_PARTS 64
 #endif
-static_assert(SCA_H36_SCAN_VEC == 0 || SCA_H36_SCAN_VEC == 1);
-static_assert(SCA_H36_SCAN_CTAS > 0 && SCA_H36_SCAN_CTAS <= 65535);
 static_assert(SCA_H39_KV_PARTS > 0 && SCA_H39_KV_PARTS <= 64);
 
 #ifndef SCA_H6_STRIPES

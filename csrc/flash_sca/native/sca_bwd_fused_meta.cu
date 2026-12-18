@@ -6,18 +6,25 @@
 #include <cuda_runtime.h>
 #include <climits>
 
-#ifndef XATTN_FUSED_AOS4
-#define XATTN_FUSED_AOS4 0
-#endif
-
 namespace xattn::ops::flash_sca_native::umma {
 namespace {
 
 #if SCA_H36_FP16_DQ
 // Per-(b,hk) KV max-abs scan + per-(b,hk,qt,gh) single-pass tile scale selection
 // + 128-bit uint4 vectorized H36Finalize (0 float atomics, 0 host sync, CUDA-Graph safe).
+// Ignore non-finite BF16/FP32 values during magnitude scans so masked/unseen NaN/Inf
+// rows never poison the per-tile exponent shift (visible NaN/Inf still propagates
+// naturally through the MMA path because every valid shift yields a finite positive power of 2).
+__device__ __forceinline__ unsigned H36FiniteAbsBf16(unsigned raw16) {
+  const unsigned a = raw16 & 0x7fffu;
+  return (a < 0x7f80u) ? a : 0u;
+}
+__device__ __forceinline__ unsigned H36FiniteAbsF32(float x) {
+  const unsigned a = __float_as_uint(x) & 0x7fffffffu;
+  return (a < 0x7f800000u) ? a : 0u;
+}
 __device__ __forceinline__ unsigned H36AbsBf16Word(unsigned x) {
-  return max(x & 0x7fffu, (x >> 16) & 0x7fffu);
+  return max(H36FiniteAbsBf16(x), H36FiniteAbsBf16(x >> 16));
 }
 __device__ __forceinline__ unsigned H36AbsBf16U4(const uint4& x) {
   return max(max(H36AbsBf16Word(x.x), H36AbsBf16Word(x.y)),
@@ -124,7 +131,7 @@ __global__ void H36ScanKv(Params p, FusedCohortScratch s) {
           if (aligned) acc = max(acc, H36AbsBf16U4(__ldg(reinterpret_cast<const uint4*>(sc + elem_off))));
           else {
 #pragma unroll
-            for (int e = 0; e < 8; ++e) acc = max(acc, unsigned(sc[elem_off + e]) & 0x7fffu);
+            for (int e = 0; e < 8; ++e) acc = max(acc, H36FiniteAbsBf16(sc[elem_off + e]));
           }
         }
       };
@@ -251,7 +258,7 @@ __global__ void H36ScanTileAndChoose(Params p, FusedCohortScratch s) {
           if (dy_aligned) mdo = max(mdo, H36AbsBf16U4(dy_vec[idx]));
           else {
 #pragma unroll
-            for (int e = 0; e < 8; ++e) mdo = max(mdo, unsigned(dy_sc[idx * 8 + e]) & 0x7fffu);
+            for (int e = 0; e < 8; ++e) mdo = max(mdo, H36FiniteAbsBf16(dy_sc[idx * 8 + e]));
           }
         }
       }
@@ -270,7 +277,7 @@ __global__ void H36ScanTileAndChoose(Params p, FusedCohortScratch s) {
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
       const int r = lane + k * 32;
-      if (live[r]) mdl = max(mdl, __float_as_uint(dl[r]) & 0x7fffffffu);
+      if (live[r]) mdl = max(mdl, H36FiniteAbsF32(dl[r]));
     }
     mdl = H36WarpMax(mdl);
     if (lane == 0) {
@@ -287,15 +294,23 @@ __global__ void H36ScanTileAndChoose(Params p, FusedCohortScratch s) {
           mk = max(mk, s.h36_partials[kv_base + part * 2 + 1]);
         }
       }
+      auto finite_pos = [](unsigned bits) -> bool {
+        return bits != 0u && bits < 0x7f800000u;
+      };
       int shift = 0;
-      if (mk && ((bdo && mv) || mdl)) {
-        const int missing = -10000;
-        const int dot = (bdo && mv)
-            ? (ilogbf(__uint_as_float(bdo)) + 1 + ilogbf(__uint_as_float(mv)) + 1 + 7)
-            : missing;
-        const int delta = mdl ? (ilogbf(__uint_as_float(mdl)) + 1) : missing;
-        const int bound = max(dot, delta) + 1 + ilogbf(__uint_as_float(mk)) + 1;
-        shift = max(-120, min(120, 10 - bound));
+      if (finite_pos(mk) && ((finite_pos(bdo) && finite_pos(mv)) || finite_pos(mdl))) {
+        constexpr int64_t kMissing = -10000LL;
+        const int64_t dot = (finite_pos(bdo) && finite_pos(mv))
+            ? (int64_t(ilogbf(__uint_as_float(bdo))) + 1LL +
+               int64_t(ilogbf(__uint_as_float(mv))) + 1LL + 7LL)
+            : kMissing;
+        const int64_t delta = finite_pos(mdl)
+            ? (int64_t(ilogbf(__uint_as_float(mdl))) + 1LL)
+            : kMissing;
+        const int64_t bound =
+            max(dot, delta) + 1LL + int64_t(ilogbf(__uint_as_float(mk))) + 1LL;
+        const int64_t raw_shift = 10LL - bound;
+        shift = static_cast<int>(max(int64_t(-120), min(int64_t(120), raw_shift)));
       }
       const int64_t out = ((int64_t(b) * s.nqt + qt) * Hq + hq) * 2;
       s.h36_scales[out + 0] = ldexpf(1.f, shift);
@@ -326,7 +341,7 @@ __device__ __forceinline__ uint2 H36SumPack4(const uint2& v0, const uint2& v1,
 }
 
 template<int Stripes>
-__global__ void H36Finalize(Params p, FusedCohortScratch s, int b, int hk, const int* masks) {
+__global__ __launch_bounds__(256) void H36Finalize(Params p, FusedCohortScratch s, int b, int hk, const int* masks) {
   const int qt = blockIdx.x / p.group, g = blockIdx.x % p.group;
   const int tid = threadIdx.x;
   __shared__ uint8_t live[128];
@@ -347,7 +362,7 @@ __global__ void H36Finalize(Params p, FusedCohortScratch s, int b, int hk, const
   const float fwd_scale =
       s.h36_scales[((int64_t(b) * s.nqt + qt) * p.query_heads + int64_t(hk) * p.group + g) * 2 + 1];
 
-#if XATTN_FUSED_AOS4
+  static_assert(XATTN_FUSED_AOS4 == 1, "H36Finalize requires AoS4 FP16 tile layout");
   const int64_t tile_stride_u4 = int64_t(s.nqt) * p.group * 2048;
   const int64_t tile_base_u4 = (int64_t(qt) * p.group + g) * 2048;
   const auto* dq_u4 = reinterpret_cast<const uint4*>(s.dq);
@@ -412,23 +427,6 @@ __global__ void H36Finalize(Params p, FusedCohortScratch s, int b, int hk, const
     reduce_pair(raw0, fg0, lr0);
     reduce_pair(raw1, fg1, lr1);
   }
-#else
-  for (int i = tid; i < 4096; i += blockDim.x) {
-    const int fg = i / 128, lr = i % 128;
-    float a[4] = {0, 0, 0, 0};
-    if (live[lr]) {
-      for (int st = 0; st < Stripes; ++st) if (present & (1 << st)) {
-        const int64_t off = ((int64_t(st) * s.nqt + qt) * p.group + g) * 16384 + lr * 128 + fg * 4;
-        const __half* src = reinterpret_cast<const __half*>(s.dq) + off;
-        for (int j = 0; j < 4; ++j) a[j] += __half2float(src[j]);
-      }
-      for (int j = 0; j < 4; ++j) a[j] *= fwd_scale;
-    }
-    union { __nv_bfloat16 v[4]; uint2 u; } packed;
-    for (int j = 0; j < 4; ++j) packed.v[j] = __float2bfloat16_rn(a[j]);
-    rounded[lr * 32 + (fg ^ (lr & 15))] = packed.u;
-  }
-#endif
 
   __syncthreads();
   auto* out_bf16 = static_cast<__nv_bfloat16*>(p.dq);
@@ -689,7 +687,9 @@ cudaError_t LaunchH36TileScales(const UmmaLaunchParams& launch, const FusedCohor
                                 cudaStream_t stream) {
 #if SCA_H36_FP16_DQ
   const Params& p = launch.params;
-  if (!s.h36_scales || !s.h36_partials || p.element != Element::kBFloat16)
+  if (!s.h36_scales || !s.h36_partials || !p.dy || !p.delta || !p.row_lo || !p.row_hi ||
+      p.element != Element::kBFloat16 || p.qk_dim != 128 || p.value_dim != 128 ||
+      p.group <= 0 || p.kv_heads <= 0 || p.query_heads != p.group * p.kv_heads)
     return cudaErrorInvalidValue;
   const dim3 grid(unsigned(s.nqt), unsigned(p.batch));
   H36ScanTileAndChoose<<<grid, 256, 0, stream>>>(p, s);
@@ -762,7 +762,7 @@ cudaError_t LaunchFusedCohortFinalizeT(const UmmaLaunchParams& launch,
   if(!s.h36_scales || p.element!=Element::kBFloat16) return cudaErrorInvalidValue;
   H36Finalize<Stripes><<<unsigned(int64_t(s.nqt)*p.group),256,0,stream>>>(p,s,b,hk,masks);
   return cudaGetLastError();
-#endif
+#else
 #if XATTN_FUSED_AOS4
   const unsigned grid = unsigned(int64_t(s.nqt) * p.group);
   if (p.element == Element::kBFloat16)
@@ -777,6 +777,7 @@ cudaError_t LaunchFusedCohortFinalizeT(const UmmaLaunchParams& launch,
     h6::FinalizeReduceDqKernel<__half,Stripes><<<grid, 256, 0, stream>>>(p, s.dq, b, hk, masks);
 #endif
   return cudaGetLastError();
+#endif
 }
 
 cudaError_t LaunchFusedCohortFinalize(const UmmaLaunchParams& launch,
