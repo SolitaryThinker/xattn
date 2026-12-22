@@ -716,7 +716,10 @@ def test_flash_sca_umma_baseline_parity_and_r128_bwd_edges(monkeypatch):
     )
 
     # 2c. FP16 Persistent causal row 127: CTA sanitizes keys 0..63 while warp uses full-warp FMA;
-    #     dot0 = 3 * 8192^2 + 96 at sl2 = 1.5 gives FMA exp +16 (FP16 packed +Inf) * V[0]=+Inf -> +Inf.
+    #     dot0 = 3 * 8192^2 + 96 at sl2 = 1.5 gives FMA exp +16 (FP16 packed +Inf):
+    #     - single high key with V[0]=+Inf -> +Inf
+    #     - duplicate high key K[1]=K[0] with original V[1]=0 -> genuine +Inf * 0 = NaN
+    #     - sl2 = 24 (FMA residual +256 -> lsum = +Inf, inv = 0) -> genuine +Inf * 0 = NaN
     qr1 = torch.zeros((1, 128, 4, 128), dtype=torch.float16, device=device)
     kr1 = torch.zeros((1, 128, 4, 128), dtype=torch.float16, device=device)
     vr1 = torch.zeros((1, 128, 4, 128), dtype=torch.float16, device=device)
@@ -728,6 +731,16 @@ def test_flash_sca_umma_baseline_parity_and_r128_bwd_edges(monkeypatch):
     out_r1 = xattn.flash_sca(qr1, kr1, vr1, chunk_size=128, scale=1.5 * math.log(2.0))
     assert (out_r1[0, 127, :, 0] == float("inf")).all(), (
         f"FP16 Persistent packed +Inf * V[0]=+Inf lost +Inf: {out_r1[0, 127, :, 0]}"
+    )
+    kr1_dup = kr1.clone()
+    kr1_dup[:, 1] = kr1[:, 0]
+    out_r1_dup = xattn.flash_sca(qr1, kr1_dup, vr1, chunk_size=128, scale=1.5 * math.log(2.0))
+    assert torch.isnan(out_r1_dup[0, 127, :, 0]).all(), (
+        f"FP16 Persistent duplicate high key +Inf * V[1]=0 overwrote NaN: {out_r1_dup[0, 127, :, 0]}"
+    )
+    out_r1_inf_lsum = xattn.flash_sca(qr1, kr1, vr1, chunk_size=128, scale=24.0 * math.log(2.0))
+    assert torch.isnan(out_r1_inf_lsum[0, 127, :, 0]).all(), (
+        f"FP16 Persistent lsum=+Inf normalization overwrote NaN: {out_r1_inf_lsum[0, 127, :, 0]}"
     )
 
     # 2d. Segmented level-0 UMMA leaf (seg=True, sub=False) still contracts s*sl2 - m2 via FMA:

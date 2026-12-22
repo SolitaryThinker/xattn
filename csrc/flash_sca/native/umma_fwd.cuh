@@ -512,16 +512,42 @@ __device__ __forceinline__ void UmmaFixOverflowedO(
         }
         if (dot == -INFINITY) continue;
         const float v_f = ElemToFloat<E>(vrow[col]);
-        if (!isfinite(v_f)) {
-          const float y = sub ? UmmaScaledDiff(dot, new_m, p.scale, sl2)
-                              : (tile_is_full ? fmaf(dot, sl2, -new_m)
-                                              : (__fmul_rn(dot, sl2) - new_m));
+        bool add_inf_term = false;
+        double inf_term = 0.0;
+        if (!sub) {
+          const float y = tile_is_full ? fmaf(dot, sl2, -new_m) : (__fmul_rn(dot, sl2) - new_m);
           const float p_fwd = UmmaElemRound<E>(UmmaFastExp2(y));
-          if (p_fwd == 0.f) {
+          if (isnan(p_fwd)) {
+            forced_nan = true;
+            break;
+          }
+          if (!isfinite(v_f)) {
+            if (p_fwd == 0.f) {
+              forced_nan = true;
+              break;
+            }
+            has_nf_acc = true;
+            add_inf_term = true;
+            inf_term = static_cast<double>(v_f);
+          } else if (isinf(p_fwd)) {
+            if (v_f == 0.f) {
+              forced_nan = true;
+              break;
+            }
+            has_nf_acc = true;
+            add_inf_term = true;
+            inf_term = (v_f > 0.f) ? static_cast<double>(INFINITY) : static_cast<double>(-INFINITY);
+          }
+        } else if (!isfinite(v_f)) {
+          const float p_fwd =
+              UmmaElemRound<E>(UmmaFastExp2(UmmaScaledDiff(dot, new_m, p.scale, sl2)));
+          if (p_fwd == 0.f || isnan(p_fwd)) {
             forced_nan = true;
             break;
           }
           has_nf_acc = true;
+          add_inf_term = true;
+          inf_term = static_cast<double>(v_f);
         }
         const double dot_d = static_cast<double>(dot);
         if (!has_m || ((scale_d >= 0.0) ? (dot_d > m_d) : (dot_d < m_d))) {
@@ -534,9 +560,10 @@ __device__ __forceinline__ void UmmaFixOverflowedO(
           has_m = true;
         }
         const double p_d = (dot_d == m_d) ? 1.0 : exp((dot_d - m_d) * scale_d);
-        // For admitted +-Inf V with verified p_fwd > 0, add +-Inf directly so FP64
-        // weight underflow on large raw score differences cannot reintroduce 0 * Inf = NaN.
-        num += isfinite(v_f) ? (p_d * static_cast<double>(v_f)) : static_cast<double>(v_f);
+        // For admitted +-Inf V (or packed +Inf weight with non-zero V) once issuing-tile
+        // zero-product checks pass, add +-Inf directly so FP64 underflow on large raw score
+        // differences cannot reintroduce 0 * Inf = NaN.
+        num += add_inf_term ? inf_term : (p_d * static_cast<double>(v_f));
         den += p_d;
       }
       running_m = new_m;
@@ -1056,7 +1083,7 @@ __global__ void __launch_bounds__(kThreads) ForwardKernel(
     if (row_ok) {
 #pragma unroll
       for (int j = 0; j < 32; ++j) o[j] *= inv;
-      if (!nan_row && lsum > 0.f) {
+      if (!nan_row && lsum > 0.f && isfinite(lsum)) {
         UmmaFixOverflowedO<Elem, 32, kBN, false, true>(o, p, b, hq, kvh, i, c, bd.lo, bd.hi, seg,
                                                        qseg, kseg_b_epi, 0, 0x7fffffff, 0x7fffffff,
                                                        -1, 0.f, sub);

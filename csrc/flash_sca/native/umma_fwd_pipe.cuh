@@ -1489,7 +1489,7 @@ __global__ void __launch_bounds__(
             o[2 * x] = m2.x;
             o[2 * x + 1] = m2.y;
           }
-          if (!nan_row && lsum > 0.f) {
+          if (!nan_row && lsum > 0.f && isfinite(lsum)) {
             UmmaFixOverflowedO<E, 32, Pl::kKeys, true>(o, p, b, hq, kvh, i, cc, bd.lo, bd.hi, seg,
                                                        qseg, kplane, max_lo, min_hi, 0x7fffffff, -1,
                                                        rescale_thr, false);
@@ -1553,7 +1553,7 @@ __global__ void __launch_bounds__(
               o[2 * x] = m2.x;
               o[2 * x + 1] = m2.y;
             }
-            if (!nan_row && lsum > 0.f) {
+            if (!nan_row && lsum > 0.f && isfinite(lsum)) {
               UmmaFixOverflowedO<E, 32, Pl::kKeys, true>(o, p, b, hq, kvh, i, cc, bd.lo, bd.hi, seg,
                                                          qseg, kplane, max_lo, min_hi, 0x7fffffff,
                                                          -1, rescale_thr, false);
@@ -2364,7 +2364,7 @@ __global__ void __launch_bounds__(32 * 6, 2)
               o[2 * x] = m2.x;
               o[2 * x + 1] = m2.y;
             }
-            if (!nan_row && lsum > 0.f) {
+            if (!nan_row && lsum > 0.f && isfinite(lsum)) {
               UmmaFixOverflowedO<E, 64, Pl::kKeys, true>(o, p, ti.b, ti.hq, ti.kvh, i, s * 64,
                                                          bd.lo, bd.hi, false, 0, nullptr, ti.max_lo,
                                                          ti.min_hi, warp_full_lo, warp_full_hi,
