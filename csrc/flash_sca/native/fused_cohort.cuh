@@ -97,7 +97,7 @@ __global__ __launch_bounds__(256,1) void Core(const __grid_constant__ UmmaLaunch
         const int hq=hk*p.group+gh;
         if(tid<128) {
           const int64_t ix=(int64_t(batch)*p.query_heads+hq)*p.q_length+qt*128+tid;
-          const float l=p.lse_in[ix]; nl[tid]=isfinite(l)?-l*pt::kLog2e:-INFINITY;
+          const float l=p.lse_in[ix]; nl[tid]=isnan(l)?l:(isfinite(l)?-l*pt::kLog2e:-INFINITY);
           dl[tid]=p.delta[ix];
         }
         if(tid==0) {

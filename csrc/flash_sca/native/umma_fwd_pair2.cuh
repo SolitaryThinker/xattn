@@ -179,9 +179,6 @@ struct Pair2Plan {
   static_assert(sizeof(PersistTileInfo) % 4 == 0, "tile info copied as words");
 };
 
-static __device__ unsigned int g_pair2_work_counter = 0u;
-static __device__ unsigned int g_pair2_done_ctas = 0u;
-
 // The work tile of id work_id over (b, qt, kvh, head pair): DecodePersistWork's order with the
 // group halved; .hq is the pair's first head (CTA r takes hq + r).
 __device__ __forceinline__ PersistTileInfo DecodePair2Work(const UmmaLaunchParams& lp,
@@ -531,8 +528,7 @@ __global__ void __launch_bounds__(32 * 6, 2)
       RingPos<Pl::kVS> v_pos;
       int k_step = 0;
       int v_step = 0;
-      unsigned int* const cnt_ptr =
-          (lp.maps.fwd_counter != nullptr) ? lp.maps.fwd_counter : &g_pair2_work_counter;
+      unsigned int* const cnt_ptr = lp.maps.fwd_counter;
       for (int tile_t = 0;; ++tile_t) {
         const int slot = tile_t & 3;
         PersistTileInfo ti;
@@ -606,6 +602,10 @@ __global__ void __launch_bounds__(32 * 6, 2)
           unsigned char* const dst = sv + v_pos.st * Pl::kVStageBytes;
           if (rank == 0) {
             MbarArriveExpectTx(bar(Pl::kBarVFull + v_pos.st), 2 * Pl::kVStageBytes);
+          } else if (tile_t > 0 && j == 0) {
+            // Cluster-scope release publishes rank 1's OStoreDone completion across all sv stages
+            // before rank 0 consumes V(0..n-1) for this tile.
+            ArriveClusterRelease(lbar(Pl::kBarVFull + v_pos.st));
           } else {
             ArriveCluster(lbar(Pl::kBarVFull + v_pos.st));
           }
@@ -813,6 +813,21 @@ __global__ void __launch_bounds__(32 * 6, 2)
     uint32_t pv_ph = 0;
     uint32_t nf_ph = 0;
     bool have_prev = false;
+    bool prev_partial = false;
+    auto warp_arrive_p = [&]() {
+      TmemFenceBeforeSync();
+      __syncwarp();
+      if (lane == 0) {
+        if (rank == 1u && prev_partial) {
+          // Cluster-scope release retires rank 1's prior *sm_nf_mask read before rank 0 can
+          // overwrite peer_sm_nf on a subsequent partial step.
+          ArriveClusterRelease(lead_p);
+        } else {
+          ArriveCluster(lead_p);
+        }
+      }
+      prev_partial = false;
+    };
 
     for (int tile_t = 0;; ++tile_t) {
       const int slot = tile_t & 3;
@@ -858,10 +873,11 @@ __global__ void __launch_bounds__(32 * 6, 2)
             wait_prev_pv();
             TmemStore32(lane_base | (tbase + Pl::kPCol), pk);
             TmemWaitSt();
-            warp_arrive(lead_p);
+            warp_arrive_p();
             if (!pair_full) {
               WaitC(bar(Pl::kBarNf), nf_ph);
               nf_ph ^= 1u;
+              prev_partial = true;
             }
             have_prev = true;
             continue;
@@ -986,17 +1002,17 @@ __global__ void __launch_bounds__(32 * 6, 2)
             for (int x = 0; x < 16; ++x) {
               const float2 p0 = Fmul2(make_float2(o[2 * x], o[2 * x + 1]), a2);
               const float2 p1 = Fmul2(make_float2(o[32 + 2 * x], o[32 + 2 * x + 1]), a2);
-              w0[2 * x] = __float_as_uint((clear && !isnan(o[2 * x])) ? 0.f : p0.x);
-              w0[2 * x + 1] = __float_as_uint((clear && !isnan(o[2 * x + 1])) ? 0.f : p0.y);
-              w1[2 * x] = __float_as_uint((clear && !isnan(o[32 + 2 * x])) ? 0.f : p1.x);
-              w1[2 * x + 1] = __float_as_uint((clear && !isnan(o[32 + 2 * x + 1])) ? 0.f : p1.y);
+              w0[2 * x] = __float_as_uint((clear && isfinite(o[2 * x])) ? 0.f : p0.x);
+              w0[2 * x + 1] = __float_as_uint((clear && isfinite(o[2 * x + 1])) ? 0.f : p0.y);
+              w1[2 * x] = __float_as_uint((clear && isfinite(o[32 + 2 * x])) ? 0.f : p1.x);
+              w1[2 * x + 1] = __float_as_uint((clear && isfinite(o[32 + 2 * x + 1])) ? 0.f : p1.y);
             }
             TmemStore32(lane_base | (tbase + Pl::kOCol + c), w0);
             TmemStore32(lane_base | (tbase + Pl::kOCol + c + 32), w1);
           }
         }
         TmemWaitSt();
-        warp_arrive(lead_p);
+        warp_arrive_p();
         have_prev = true;
         if (!pair_full) {
           WaitC(bar(Pl::kBarNf), nf_ph);
@@ -1049,11 +1065,13 @@ __global__ void __launch_bounds__(32 * 6, 2)
               TmemFenceBeforeSync();
             }
           }
+          prev_partial = true;
         }
       }
 
       // ------------------------------------------------------------ epilogue (stages into sv)
-      const float inv = lsum > 0.f ? 1.f / lsum : 0.f;
+      const bool nan_row = live && (isnan(lsum) || isnan(m_used));
+      const float inv = nan_row ? __int_as_float(0x7fc00000) : (lsum > 0.f ? 1.f / lsum : 0.f);
       const bool tile_in_range = static_cast<int64_t>(ti.qt) * kPipeRows < p.q_length;
       if (ti.n == 0) have_prev = true;
       wait_prev_pv();
@@ -1112,7 +1130,9 @@ __global__ void __launch_bounds__(32 * 6, 2)
       }
       if (row_in_range && p.lse != nullptr) {
         p.lse[(int64_t(ti.b) * p.query_heads + hq) * p.q_length + i] =
-            (live && lsum > 0.f) ? (0.6931471805599453f * m_used + __logf(lsum)) : -INFINITY;
+            nan_row ? __int_as_float(0x7fc00000)
+                    : ((live && lsum > 0.f) ? (0.6931471805599453f * m_used + __logf(lsum))
+                                            : -INFINITY);
       }
       if (row == 0 && tile_in_range) {
         TmaStoreWaitRead();
@@ -1134,13 +1154,6 @@ __global__ void __launch_bounds__(32 * 6, 2)
   if (warp == Pl::kMmaWarp) TmemDealloc2(tbase, Pl::kAllocCols);
   __syncthreads();
   ClusterSync();
-  if (lp.maps.fwd_counter == nullptr && tid == 0) {
-    __threadfence();
-    if (atomicAdd(&g_pair2_done_ctas, 1u) == gridDim.x - 1u) {
-      atomicExch(&g_pair2_work_counter, 0u);
-      atomicExch(&g_pair2_done_ctas, 0u);
-    }
-  }
 }
 
 // Read once on the first eligible Pair2 launch. Both element types share
@@ -1241,8 +1254,33 @@ int LaunchPair2PersistentMode(const UmmaLaunchParams& lp, cudaStream_t stream) {
   cfg.attrs = attr;
   cfg.numAttrs = 1;
 
+  struct ScopedFwdCounter {
+    unsigned int* ptr = nullptr;
+    cudaStream_t stream = nullptr;
+    bool owned = false;
+    ~ScopedFwdCounter() {
+      if (owned && ptr != nullptr) (void)cudaFreeAsync(ptr, stream);
+    }
+  };
+  ScopedFwdCounter owned_counter;
+  UmmaLaunchParams lp_use = lp;
+  if (lp_use.maps.fwd_counter == nullptr) {
+    if (cudaMallocAsync(reinterpret_cast<void**>(&owned_counter.ptr), sizeof(unsigned int),
+                        stream) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return 2;
+    }
+    owned_counter.stream = stream;
+    owned_counter.owned = true;
+    if (cudaMemsetAsync(owned_counter.ptr, 0, sizeof(unsigned int), stream) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return 2;
+    }
+    lp_use.maps.fwd_counter = owned_counter.ptr;
+  }
+
   (void)cudaGetLastError();
-  const cudaError_t err = cudaLaunchKernelEx(&cfg, kernel, lp, kRescaleThreshold, total_tiles);
+  const cudaError_t err = cudaLaunchKernelEx(&cfg, kernel, lp_use, kRescaleThreshold, total_tiles);
   if (err != cudaSuccess) {
     PostAttemptErrorSlot() = err;
     ThrowPostAttemptError("the pair (128,128) body (PipeForwardPair2Kernel)");

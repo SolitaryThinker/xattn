@@ -623,6 +623,7 @@ __global__ void __launch_bounds__(kThreads) ForwardKernel(
       vis_mask = 0ull;
     }
 
+    const bool first_vis = (m2 == -INFINITY);
     float alpha = 1.f;  // O/lsum rescale for this key tile; stays 1 when tmax is -inf
     if (tmax > -INFINITY) {
       if (sub) {
@@ -646,12 +647,9 @@ __global__ void __launch_bounds__(kThreads) ForwardKernel(
     // alpha == 0 is NOT a skip: it means the old row maximum is more than a
     // bf16-representable factor below the new one, so every earlier key's
     // contribution has underflowed to nothing and the old O accumulator must be
-    // CLEARED, not carried. Leaving it in place adds stale, unscaled output to
-    // the new tile's P*V - a wrong answer, not a rounding one. So the round trip
-    // runs for alpha != 1 (including 0) and the store is a select: 0 where the
-    // row underflowed, o * alpha everywhere else. The select also keeps the clear
-    // exact if O ever holds an infinity, where 0 * inf would be NaN.
-    const bool need_rescale = (tmax > -INFINITY) && alpha != 1.f;
+    // CLEARED for finite accumulators, while preserving non-finite (Inf/NaN)
+    // contributions via IEEE multiplication (0 * Inf = NaN, 0 * NaN = NaN).
+    const bool need_rescale = (nt > 0) && !first_vis && (tmax > -INFINITY) && alpha != 1.f;
     if (__any_sync(0xffffffffu, need_rescale)) {
       const float a = need_rescale ? alpha : 1.f;
       const bool clear = need_rescale && alpha == 0.f;
@@ -660,8 +658,11 @@ __global__ void __launch_bounds__(kThreads) ForwardKernel(
         TmemLoad32(lane_base | (tbase + Plan::kOCol + c), o);
         TmemWaitLd();
 #pragma unroll
-        for (int j = 0; j < 32; ++j) o[j] = clear ? 0.f : o[j] * a;
-        TmemStore32(lane_base | (tbase + Plan::kOCol + c), *reinterpret_cast<uint32_t(*)[32]>(o));
+        for (int j = 0; j < 32; ++j) o[j] = (clear && isfinite(o[j])) ? 0.f : o[j] * a;
+        uint32_t ow[32];
+#pragma unroll
+        for (int j = 0; j < 32; ++j) ow[j] = __float_as_uint(o[j]);
+        TmemStore32(lane_base | (tbase + Plan::kOCol + c), ow);
       }
     }
 
@@ -681,7 +682,7 @@ __global__ void __launch_bounds__(kThreads) ForwardKernel(
         tsum += e0 + e1;
         pv[c >> 1] = ElemTraits<Elem>::Pack2(e0, e1);
       }
-      if (tmax > -INFINITY) lsum = lsum * alpha + tsum;
+      if (tmax > -INFINITY || isnan(tsum)) lsum = lsum * alpha + tsum;
     }
     TmemStore32(lane_base | (tbase + Plan::kPCol), pv);
     TmemWaitSt();
@@ -767,6 +768,9 @@ __global__ void __launch_bounds__(kThreads) ForwardKernel(
           TmemWaitSt();
         }
       }
+      // Ensure every warp has read *sm_nf_mask before warp 0 can overwrite it on a subsequent
+      // partial tile.
+      __syncthreads();
     }
 
     if (t + Plan::kStages <= t1) issue_kv(t + Plan::kStages);
@@ -774,7 +778,8 @@ __global__ void __launch_bounds__(kThreads) ForwardKernel(
 
   // ---------------------------------------------------------------- store
   const bool row_ok = row_in_range && live;
-  const float inv = lsum > 0.f ? 1.f / lsum : 0.f;
+  const bool nan_row = row_ok && (isnan(lsum) || isnan(m2));
+  const float inv = nan_row ? __int_as_float(0x7fc00000) : (lsum > 0.f ? 1.f / lsum : 0.f);
   Elem* yrow = row_ok ? reinterpret_cast<Elem*>(p.y) +
                             ((b * p.q_length + i) * p.query_heads + hq) * p.value_dim
                       : nullptr;
@@ -809,7 +814,8 @@ __global__ void __launch_bounds__(kThreads) ForwardKernel(
       // means P == 0, see LseLog2 and the leaves' lse_finite predicate) instead
       // of deriving it through INF arithmetic.
       p.lse[(b * p.query_heads + hq) * p.q_length + i] =
-          lsum > 0.f ? base + __logf(lsum) : -INFINITY;
+          nan_row ? __int_as_float(0x7fc00000)
+                  : (lsum > 0.f ? base + __logf(lsum) : -INFINITY);
     }
   } else if (row_in_range) {
     write_dead_row();

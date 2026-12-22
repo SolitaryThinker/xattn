@@ -1101,6 +1101,8 @@ std::tuple<at::Tensor, at::Tensor> Forward(
     p.tile_bounds = prepared.tile_bounds.data_ptr<int32_t>();
   }
 
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(q.get_device());
+  at::Tensor fwd_cnt_buf;
   umma::fwd_host::PreparedUmmaCall umma_call;
   if (body != umma::fwdpipe::ForwardBody::kGeneric && !order_instrument &&
       HasUmmaForwardLeaf(p.qk_dim, p.value_dim)) {
@@ -1126,7 +1128,16 @@ std::tuple<at::Tensor, at::Tensor> Forward(
       } else {
         umma_call.launch.maps.tile128_bounds_ready = use_tile128_meta;
         umma_call.launch.maps.fwd_ljf_order = fwd_ljf_ptr;
-        umma_call.launch.maps.fwd_counter = fwd_cnt_ptr;
+        if (fwd_cnt_ptr != nullptr) {
+          umma_call.launch.maps.fwd_counter = fwd_cnt_ptr;
+        } else {
+          // Give every persistent forward invocation its own zeroed counter word so overlapping
+          // streams never contend on a shared device global counter.
+          fwd_cnt_buf = EmptyCuda({1}, at::kInt, q.device());
+          C10_CUDA_CHECK(cudaMemsetAsync(fwd_cnt_buf.data_ptr(), 0, sizeof(unsigned int), stream));
+          umma_call.launch.maps.fwd_counter =
+              reinterpret_cast<unsigned int*>(fwd_cnt_buf.data_ptr<int32_t>());
+        }
       }
     }
     p.umma_maps = &umma_call.launch.maps;
@@ -1137,7 +1148,6 @@ std::tuple<at::Tensor, at::Tensor> Forward(
     return ThreadPhaseCount(Phase::kForward, Body::kUmma, Body::kUmma, State::kRan);
   };
   const int64_t umma_ran_before = umma_ran();
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(q.get_device());
   // Launch fast 1-wave RowBoundsKernel<2> (+ tile128_bounds) & BuildFwdLjf right before
   // LaunchForward (after host TMA descriptor lookup) so there is zero host bubble.
   if (visibility_plan == nullptr) {
@@ -2058,7 +2068,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
   } else {
     // Run fused RowBounds(+TileBounds) + BuildKeyRangeAndLjf on a cached HIGH-PRIORITY metadata
     // stream so tiny metadata CTAs are scheduled immediately alongside DeltaVectorKernel, and
-    // reuse a dedicated cached dq_stream so DqPipeTileCounter hits its cache with zero churn.
+    // reuse a dedicated cached dq_stream for dQ overlap.
     bsync.Ensure(dev);
     C10_CUDA_CHECK(cudaEventRecord(bsync.start, stream));
     C10_CUDA_CHECK(cudaStreamWaitEvent(bsync.meta_stream, bsync.start, 0));

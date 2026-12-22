@@ -89,7 +89,7 @@ __global__ __launch_bounds__(352,1) void AsyncCore(
       int first_qt,first_gh;
       if(AsyncNextRound(pairs,p.group,qlast+1,p.group-1,first_qt,first_gh)) {
         const int64_t ix=(int64_t(batch)*p.query_heads+hk*p.group)*p.q_length+first_qt*128+tid;
-        const float l=p.lse_in[ix]; next_l=isfinite(l)?-l*pt::kLog2e:-INFINITY;
+        const float l=p.lse_in[ix]; next_l=isnan(l)?l:(isfinite(l)?-l*pt::kLog2e:-INFINITY);
         next_d=p.delta[ix];
       }
     }
@@ -216,7 +216,7 @@ __global__ __launch_bounds__(352,1) void AsyncCore(
           // Keep next round's statistics in registers while this round computes.
           if(tid<128 && has_next) {
             const int64_t ix=(int64_t(batch)*p.query_heads+hk*p.group+next_gh)*p.q_length+next_qt*128+tid;
-            const float l=p.lse_in[ix]; next_l=isfinite(l)?-l*pt::kLog2e:-INFINITY;
+            const float l=p.lse_in[ix]; next_l=isnan(l)?l:(isfinite(l)?-l*pt::kLog2e:-INFINITY);
             next_d=p.delta[ix];
           }
           float pe[2][32];

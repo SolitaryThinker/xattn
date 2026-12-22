@@ -206,7 +206,8 @@ struct ColumnTable {
   __device__ __forceinline__ static void Store(unsigned char* tb, uint32_t slot, int col,
                                                const pt::ColumnMeta& cm) {
     const int o = static_cast<int>(slot) * kRoundQueries + col;
-    reinterpret_cast<float*>(tb + kL2)[o] = isfinite(cm.lse2) ? cm.lse2 : __int_as_float(0x7f800000);
+    reinterpret_cast<float*>(tb + kL2)[o] =
+        isnan(cm.lse2) ? cm.lse2 : (isfinite(cm.lse2) ? cm.lse2 : __int_as_float(0x7f800000));
     reinterpret_cast<float*>(tb + kDl)[o] = cm.delta;
     reinterpret_cast<int32_t*>(tb + kLo)[o] = cm.lo;
     reinterpret_cast<int32_t*>(tb + kHi)[o] = cm.hi;
@@ -483,7 +484,7 @@ __device__ __forceinline__ pt::ColumnMeta CompanionColumnOf(const Params& p, con
   }
   const int64_t stat = (b * p.kv_heads + hk) * p.q_length + i;
   const float lse = cp.lse != nullptr ? cp.lse[stat] : -INFINITY;
-  c.lse2 = isfinite(lse) ? lse * pt::kLog2e : INFINITY;
+  c.lse2 = isnan(lse) ? lse : (isfinite(lse) ? lse * pt::kLog2e : INFINITY);
   c.delta = cp.delta != nullptr ? cp.delta[stat] : 0.f;
   c.segment = segments ? p.q_segment[b * p.q_length + i] : 0;
   return c;

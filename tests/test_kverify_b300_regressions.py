@@ -134,7 +134,384 @@ def test_flash_sca_cross_bos_and_batch_isolation(hq, hkv, seg_splits, poison_mod
     if poison_mode in ("nan_1e30", "nan_only"):
         assert torch.isnan(out_p[:, :clean_start, :, 0]).all(), "Visible V NaN was swallowed in seg 0"
     elif poison_mode == "v_inf":
-        assert torch.isinf(out_p[:, :clean_start, :, 0]).all(), "Visible V +Inf was swallowed in seg 0"
+        assert torch.isposinf(out_p[:, :clean_start, :, 0]).all(), "Visible V +Inf was swallowed in seg 0"
+        assert torch.isneginf(out_p[:, 1:clean_start, :, 1]).all(), "Visible V -Inf was swallowed in seg 0"
+
+
+def test_flash_sca_single_batch_isolation():
+    """Poisoning batch 0 alone must leave ALL of batch 1 bit-identical in fwd & bwd."""
+    _require_cuda()
+    device = torch.device("cuda")
+    torch.manual_seed(2026)
+    batch, length, hq, hkv, dim = 2, 256, 12, 4, 128
+    scale = 1.0 / math.sqrt(dim)
+    bos = _make_bos_mask(batch, [128, 128], device)
+
+    q_c = torch.randn((batch, length, hq, dim), dtype=torch.bfloat16, device=device) * 0.5
+    k_c = torch.randn((batch, length, hkv, dim), dtype=torch.bfloat16, device=device) * 0.5
+    v_c = torch.randn((batch, length, hkv, dim), dtype=torch.bfloat16, device=device) * 0.5
+    dy_c = torch.randn((batch, length, hq, dim), dtype=torch.bfloat16, device=device) * 0.5
+
+    def run(q0, k0, v0, dy0):
+        q = q0.detach().clone().requires_grad_(True)
+        k = k0.detach().clone().requires_grad_(True)
+        v = v0.detach().clone().requires_grad_(True)
+        out = xattn.flash_sca(q, k, v, chunk_size=128, scale=scale, bos_mask=bos, deterministic=True)
+        out.backward(dy0)
+        return out.detach(), q.grad.detach(), k.grad.detach(), v.grad.detach()
+
+    out_ref, dq_ref, dk_ref, dv_ref = run(q_c, k_c, v_c, dy_c)
+
+    q_p, k_p, v_p, dy_p = q_c.clone(), k_c.clone(), v_c.clone(), dy_c.clone()
+    q_p[0, 0, :, 0] = float("nan")
+    k_p[0, 0, :, 0] = float("nan")
+    v_p[0, 0, :, 0] = float("nan")
+    dy_p[0, 0, :, 0] = float("nan")
+    k_p[0, 1:128, :, :] = 1e30
+    v_p[0, 1:128, :, :] = 1e30
+
+    out_p, dq_p, dk_p, dv_p = run(q_p, k_p, v_p, dy_p)
+    for name, actual, ref in [
+        ("out", out_p[1], out_ref[1]),
+        ("dq", dq_p[1], dq_ref[1]),
+        ("dk", dk_p[1], dk_ref[1]),
+        ("dv", dv_p[1], dv_ref[1]),
+    ]:
+        assert not torch.isnan(actual).any(), f"{name} leaked NaNs from batch 0 into batch 1"
+        assert torch.equal(_bf16_bits(actual), _bf16_bits(ref)), f"{name} changed bits in batch 1"
+
+
+@pytest.mark.parametrize(
+    "hq,hkv,dim,high_prec,env_override",
+    [
+        (12, 4, 128, 0, {}),
+        (4, 4, 128, 0, {}),
+        (8, 4, 64, 0, {}),
+        (8, 4, 128, 1, {}),
+        (8, 4, 128, 0, {"XATTN_SCA_UMMA_FWD": "1"}),
+    ],
+)
+def test_flash_sca_alpha_zero_preserves_nonfinite_v(
+    monkeypatch, hq, hkv, dim, high_prec, env_override
+):
+    """A large score jump (alpha == 0) must never erase an already-admitted +Inf or NaN V."""
+    _require_cuda()
+    for k_env, v_env in env_override.items():
+        monkeypatch.setenv(k_env, v_env)
+    device = torch.device("cuda")
+    length = 128
+    # Descending tile walks (Pair2/Persistent/Pipe) visit tile 1 [64..127] first, then tile 0 [0..63].
+    # Ascending tile walks (Leaf/Generic) visit tile 0 [0..63] first, then tile 1 [64..127].
+    # Test BOTH directions so every walk hits (tile with non-finite V, low score) -> (tile with huge score jump).
+    for high_on_second in (True, False):
+        q = torch.zeros((1, length, hq, dim), dtype=torch.bfloat16, device=device)
+        k = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device)
+        v = torch.ones((1, length, hkv, dim), dtype=torch.bfloat16, device=device)
+        q[:, :, :, 0] = 1.0
+        if high_on_second:
+            # Tile 0 has score 0 and V=+Inf/NaN; tile 1 has score +200 and finite V.
+            k[:, 64:, :, 0] = 200.0
+            v[:, 0, :, 0] = float("inf")
+            v[:, 1, :, 1] = float("nan")
+        else:
+            # Tile 1 has score 0 and V=+Inf/NaN; tile 0 has score +200 and finite V.
+            k[:, :64, :, 0] = 200.0
+            v[:, 64, :, 0] = float("inf")
+            v[:, 65, :, 1] = float("nan")
+        bos = _make_bos_mask(1, [length], device)
+        out = xattn.flash_sca(
+            q, k, v, chunk_size=128, scale=1.0, bos_mask=bos, high_precision_level=high_prec
+        )
+        # Query row 127 sees all 128 keys -> must remain non-finite in col 0 (+Inf*0=NaN or +Inf) and col 1 (NaN).
+        assert not torch.isfinite(out[0, 127, :, 0]).any(), (
+            f"Admitted +Inf V erased on alpha==0 (high_on_second={high_on_second})"
+        )
+        assert torch.isnan(out[0, 127, :, 1]).all(), (
+            f"Admitted NaN V erased on alpha==0 (high_on_second={high_on_second})"
+        )
+
+
+@pytest.mark.parametrize(
+    "hq,hkv,dim,high_prec,env_override,check_bwd",
+    [
+        (12, 4, 128, 0, {}, True),
+        (4, 4, 128, 0, {}, True),
+        (8, 4, 64, 0, {}, True),
+        (8, 4, 128, 0, {"XATTN_SCA_UMMA_FWD": "0"}, True),
+        (8, 4, 128, 1, {}, False),
+        (8, 4, 128, 0, {"XATTN_SCA_UMMA_FWD": "1"}, True),
+    ],
+)
+@pytest.mark.parametrize("poison_target", ["q_only", "k_only"])
+def test_flash_sca_admitted_qk_nan_propagates_lse_and_bwd(
+    monkeypatch, hq, hkv, dim, high_prec, env_override, check_bwd, poison_target
+):
+    """Admitted Q-only or K-only NaN must write NaN LSE (not -Inf) and propagate through bwd."""
+    _require_cuda()
+    for k_env, v_env in env_override.items():
+        monkeypatch.setenv(k_env, v_env)
+    device = torch.device("cuda")
+    torch.manual_seed(321)
+    seg_splits = [128, 128]
+    length = sum(seg_splits)
+    clean_start = seg_splits[0]
+    scale = 1.0 / math.sqrt(dim)
+    bos = _make_bos_mask(1, seg_splits, device)
+
+    q = torch.randn((1, length, hq, dim), dtype=torch.bfloat16, device=device) * 0.5
+    k = torch.randn((1, length, hkv, dim), dtype=torch.bfloat16, device=device) * 0.5
+    v = torch.randn((1, length, hkv, dim), dtype=torch.bfloat16, device=device) * 0.5
+    dy = torch.randn((1, length, hq, dim), dtype=torch.bfloat16, device=device) * 0.5
+
+    q_p, k_p = q.clone(), k.clone()
+    if poison_target == "q_only":
+        q_p[0, 0, :, 0] = float("nan")
+    else:
+        k_p[0, 0, :, 0] = float("nan")
+
+    out_p, lse_p = xattn.flash_sca_fwd(
+        q_p, k_p, v, 128, scale, bos_mask=bos, high_precision_level=high_prec
+    )
+    assert torch.isnan(out_p[0, 0]).all(), "Admitted Q/K NaN was swallowed in fwd output"
+    assert torch.isnan(lse_p[0, :, 0]).all(), f"Admitted {poison_target} NaN wrote non-NaN LSE: {lse_p[0, :, 0]}"
+    assert torch.isfinite(lse_p[0, :, clean_start:]).all(), "Clean segment LSE corrupted"
+    assert torch.isfinite(out_p[0, clean_start:]).all(), "Clean segment output corrupted"
+
+    if not check_bwd:
+        return
+
+    # Also verify full autograd backward propagates NaN on seg 0 and stays bit-exact on seg 1.
+    q_ref = q.clone().requires_grad_(True)
+    k_ref = k.clone().requires_grad_(True)
+    v_ref = v.clone().requires_grad_(True)
+    xattn.flash_sca(q_ref, k_ref, v_ref, chunk_size=128, scale=scale, bos_mask=bos,
+                    high_precision_level=high_prec, deterministic=True).backward(dy)
+
+    q_g = q_p.clone().requires_grad_(True)
+    k_g = k_p.clone().requires_grad_(True)
+    v_g = v.clone().requires_grad_(True)
+    xattn.flash_sca(q_g, k_g, v_g, chunk_size=128, scale=scale, bos_mask=bos,
+                    high_precision_level=high_prec, deterministic=True).backward(dy)
+
+    assert torch.isnan(q_g.grad[0, 0]).all(), "Backward dq laundered Q/K NaN"
+    assert torch.isnan(k_g.grad[0, 0]).all(), "Backward dk laundered Q/K NaN"
+    assert torch.isnan(v_g.grad[0, 0]).all(), "Backward dv laundered Q/K NaN"
+    assert torch.equal(_bf16_bits(q_g.grad[:, clean_start:]), _bf16_bits(q_ref.grad[:, clean_start:]))
+    assert torch.equal(_bf16_bits(k_g.grad[:, clean_start:]), _bf16_bits(k_ref.grad[:, clean_start:]))
+    assert torch.equal(_bf16_bits(v_g.grad[:, clean_start:]), _bf16_bits(v_ref.grad[:, clean_start:]))
+
+
+@pytest.mark.parametrize("high_prec", [0, 1])
+def test_flash_sca_generic_fp16_underflow_and_tiny_scale(monkeypatch, high_prec):
+    """Generic ForwardKernel replays rounded FP16 P (0 * Inf = NaN) and handles scale=1e-100."""
+    _require_cuda()
+    monkeypatch.setenv("XATTN_SCA_UMMA_FWD", "0")
+    device = torch.device("cuda")
+    # 1. FP16 partial tile with admitted scores 0 and -20, scale=1, V[1]=+Inf -> FP16 P[1]=0 -> NaN.
+    length, hq, hkv, dim = 64, 4, 2, 64
+    q = torch.zeros((1, length, hq, dim), dtype=torch.float16, device=device)
+    k = torch.zeros((1, length, hkv, dim), dtype=torch.float16, device=device)
+    v = torch.zeros((1, length, hkv, dim), dtype=torch.float16, device=device)
+    q[0, 1, :, 0] = 1.0
+    k[0, 0, :, 0] = 0.0
+    k[0, 1, :, 0] = -20.0
+    v[0, 1, :, 0] = float("inf")
+    bos = _make_bos_mask(1, [2, 62], device)
+    out = xattn.flash_sca(q, k, v, chunk_size=64, scale=1.0, bos_mask=bos, high_precision_level=high_prec)
+    assert torch.isnan(out[0, 1, :, 0]).all(), f"Expected NaN from FP16 0*Inf replay, got {out[0, 1, :, 0]}"
+    assert torch.isfinite(out[0, 2:]).all(), "Masked +Inf leaked across BOS in FP16 generic forward"
+
+    # 2. Tiny positive scale narrowed to FP32 0.0 must not evaluate (-Inf) * 0 = NaN on Q=K=0.
+    q0 = torch.zeros((1, length, hq, dim), dtype=torch.bfloat16, device=device)
+    k0 = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device)
+    v0 = torch.ones((1, length, hkv, dim), dtype=torch.bfloat16, device=device)
+    out0, lse0 = xattn.flash_sca_fwd(
+        q0, k0, v0, 64, 1e-100, bos_mask=bos, high_precision_level=high_prec
+    )
+    assert torch.isfinite(out0).all() and torch.allclose(out0.float(), torch.ones_like(out0.float()))
+    assert torch.isfinite(lse0).all()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dim", [64, 128, 256])
+def test_flash_sca_generic_bwd_masked_do_q_k_isolation(monkeypatch, dtype, dim):
+    """Forced XATTN_SCA_BWD_ARM=generic (DkdvKernel, DkdvRegKernel, DqKernel) isolates masked NaNs."""
+    _require_cuda()
+    monkeypatch.setenv("XATTN_SCA_BWD_ARM", "generic")
+    device = torch.device("cuda")
+    torch.manual_seed(55)
+    seg_splits = [32, 96]
+    length = sum(seg_splits)
+    hq, hkv = 4, 2
+    scale = 1.0 / math.sqrt(dim)
+    bos = _make_bos_mask(1, seg_splits, device)
+
+    q_c = torch.randn((1, length, hq, dim), dtype=dtype, device=device) * 0.5
+    k_c = torch.randn((1, length, hkv, dim), dtype=dtype, device=device) * 0.5
+    v_c = torch.randn((1, length, hkv, dim), dtype=dtype, device=device) * 0.5
+    dy_c = torch.randn((1, length, hq, dim), dtype=dtype, device=device) * 0.5
+
+    def run(q0, k0, v0, dy0):
+        q = q0.detach().clone().requires_grad_(True)
+        k = k0.detach().clone().requires_grad_(True)
+        v = v0.detach().clone().requires_grad_(True)
+        out = xattn.flash_sca(q, k, v, chunk_size=128, scale=scale, bos_mask=bos, deterministic=True)
+        out.backward(dy0)
+        return q.grad.detach(), k.grad.detach(), v.grad.detach()
+
+    dq_ref, dk_ref, dv_ref = run(q_c, k_c, v_c, dy_c)
+
+    # Poison ONLY dO in segment 0 first (tests DkdvKernel / DkdvRegKernel dV isolation),
+    # then also Q and K (tests dK / dQ isolation).
+    for poison_all in (False, True):
+        q_p, k_p, v_p, dy_p = q_c.clone(), k_c.clone(), v_c.clone(), dy_c.clone()
+        dy_p[0, 0, :, 0] = float("nan")
+        if poison_all:
+            q_p[0, 0, :, 0] = float("nan")
+            k_p[0, 0, :, 0] = float("nan")
+        dq_p, dk_p, dv_p = run(q_p, k_p, v_p, dy_p)
+        for name, actual, ref in [
+            ("dq", dq_p[:, 32:], dq_ref[:, 32:]),
+            ("dk", dk_p[:, 32:], dk_ref[:, 32:]),
+            ("dv", dv_p[:, 32:], dv_ref[:, 32:]),
+        ]:
+            assert not torch.isnan(actual).any(), f"generic bwd ({dtype}, D={dim}) leaked {name} NaN"
+            assert torch.equal(_bf16_bits(actual), _bf16_bits(ref))
+        assert torch.isnan(dv_p[0, 0, :, 0]).all(), "Visible dO NaN was swallowed in generic dV"
+
+
+def test_flash_sca_h36_extreme_scale_and_per_row_do_isolation():
+    """H36 must neither turn exact-zero dQ into NaN on scale*2^-sh overflow nor zero unit dQ via another row's dO."""
+    _require_cuda()
+    device = torch.device("cuda")
+    length, hq, hkv, dim = 128, 4, 2, 128
+    bos = _make_bos_mask(1, [length], device)
+
+    # 1. Exact zero dQ with K=2^120*e0, V=dO=e0, scale=256 (row_fwd overflows FP32 without wider scale fallback).
+    q = torch.zeros((1, length, hq, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+    k = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+    v = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+    dy = torch.zeros((1, length, hq, dim), dtype=torch.bfloat16, device=device)
+    with torch.no_grad():
+        k[:, :, :, 0] = 2.0**120
+        v[:, :, :, 0] = 1.0
+        dy[:, :, :, 0] = 1.0
+    out = xattn.flash_sca(q, k, v, chunk_size=128, scale=256.0, bos_mask=bos, deterministic=True)
+    out.backward(dy)
+    assert torch.isfinite(q.grad[:, 0]).all(), f"H36 turned exact-zero dQ into NaN: {q.grad[0, 0, 0, :4]}"
+    assert (q.grad[:, 0] == 0).all()
+
+    # 2. Per-row dO/delta shift isolation: query 1 has exact dQ1 = e0 even when query 100 has dO = 2^100*e0.
+    q2 = torch.zeros((1, length, hq, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+    k2 = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+    v2 = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+    dy2 = torch.zeros((1, length, hq, dim), dtype=torch.bfloat16, device=device)
+    with torch.no_grad():
+        k2[:, 0, :, 0] = 1.0
+        v2[:, 0, :, 0] = 1.0
+        k2[:, 1, :, 0] = -1.0
+        v2[:, 1, :, 0] = -1.0
+        dy2[:, 1, :, 0] = 1.0
+        dy2[:, 100, :, 0] = 2.0**100
+    out2 = xattn.flash_sca(q2, k2, v2, chunk_size=128, scale=1.0, bos_mask=bos, deterministic=True)
+    out2.backward(dy2)
+    # Inclusive query 1: P0=P1=0.5, dP0=1, dP1=-1, delta1=0 -> dS0=0.5, dS1=-0.5 -> dQ1 = (0.5*1 + (-0.5)*(-1))*e0 = 1.0*e0.
+    torch.testing.assert_close(
+        q2.grad[0, 1, :, 0].float(), torch.ones(hq, device=device), atol=1e-2, rtol=1e-2
+    )
+
+
+def test_flash_sca_h36_128_single_row_segments():
+    """H36 backward handles a 128-row tile with 128 one-row BOS segments accurately."""
+    _require_cuda()
+    device = torch.device("cuda")
+    torch.manual_seed(77)
+    length, hq, hkv, dim = 128, 24, 8, 128
+    scale = 1.0 / math.sqrt(dim)
+    bos = torch.ones((1, length), dtype=torch.bool, device=device)
+    q = (torch.randn((1, length, hq, dim), dtype=torch.bfloat16, device=device) * 0.5).requires_grad_(True)
+    k = (torch.randn((1, length, hkv, dim), dtype=torch.bfloat16, device=device) * 0.5).requires_grad_(True)
+    v = (torch.randn((1, length, hkv, dim), dtype=torch.bfloat16, device=device) * 0.5).requires_grad_(True)
+    dy = torch.randn((1, length, hq, dim), dtype=torch.bfloat16, device=device) * 0.5
+    out = xattn.flash_sca(q, k, v, chunk_size=128, scale=scale, bos_mask=bos, deterministic=True)
+    out.backward(dy)
+    # With 1-token BOS segments, softmax weight is 1.0 on diagonal -> out == repeat(v), dQ == 0, dK == 0, dV == sum_g(dy).
+    v_rep = v.detach().repeat_interleave(hq // hkv, dim=2)
+    torch.testing.assert_close(out.float(), v_rep.float(), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(q.grad.float(), torch.zeros_like(q.grad.float()), atol=1e-4, rtol=0.0)
+    torch.testing.assert_close(k.grad.float(), torch.zeros_like(k.grad.float()), atol=1e-4, rtol=0.0)
+    dv_ref = dy.float().view(1, length, hkv, hq // hkv, dim).sum(dim=3)
+    torch.testing.assert_close(v.grad.float(), dv_ref, atol=2e-2, rtol=2e-2)
+
+
+def test_flash_sca_concurrent_streams_dense_forward():
+    """Overlapping dense persistent forward launches on distinct streams must not share a work counter."""
+    _require_cuda()
+    device = torch.device("cuda")
+    torch.manual_seed(88)
+    for hq, hkv in [(12, 4), (4, 4)]:
+        q1 = torch.randn((1, 256, hq, 128), dtype=torch.bfloat16, device=device) * 0.5
+        k1 = torch.randn((1, 256, hkv, 128), dtype=torch.bfloat16, device=device) * 0.5
+        v1 = torch.randn((1, 256, hkv, 128), dtype=torch.bfloat16, device=device) * 0.5
+        q2 = torch.randn((1, 256, hq, 128), dtype=torch.bfloat16, device=device) * 0.5
+        k2 = torch.randn((1, 256, hkv, 128), dtype=torch.bfloat16, device=device) * 0.5
+        v2 = torch.randn((1, 256, hkv, 128), dtype=torch.bfloat16, device=device) * 0.5
+        ref1 = xattn.flash_sca(q1, k1, v1, chunk_size=128)
+        ref2 = xattn.flash_sca(q2, k2, v2, chunk_size=128)
+        torch.cuda.synchronize()
+        s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
+        for _ in range(10):
+            with torch.cuda.stream(s1):
+                o1 = xattn.flash_sca(q1, k1, v1, chunk_size=128)
+            with torch.cuda.stream(s2):
+                o2 = xattn.flash_sca(q2, k2, v2, chunk_size=128)
+            torch.cuda.synchronize()
+            assert torch.equal(_bf16_bits(o1), _bf16_bits(ref1))
+            assert torch.equal(_bf16_bits(o2), _bf16_bits(ref2))
+
+
+def test_flash_sca_leaf_consecutive_partial_tiles(monkeypatch):
+    """Single-CTA UMMA leaf preserves admitted V NaNs across consecutive partial tiles without races."""
+    _require_cuda()
+    monkeypatch.setenv("XATTN_SCA_UMMA_FWD", "1")
+    device = torch.device("cuda")
+    torch.manual_seed(66)
+    seg_splits = [32, 64, 160]
+    length = sum(seg_splits)
+    q = torch.randn((1, length, 8, 128), dtype=torch.bfloat16, device=device) * 0.5
+    k = torch.randn((1, length, 4, 128), dtype=torch.bfloat16, device=device) * 0.5
+    v = torch.randn((1, length, 4, 128), dtype=torch.bfloat16, device=device) * 0.5
+    bos = _make_bos_mask(1, seg_splits, device)
+
+    out_ref = xattn.flash_sca(q, k, v, chunk_size=128, bos_mask=bos)
+    v_p = v.clone()
+    v_p[0, 0, :, 0] = float("nan")
+    v_p[0, 32, :, 1] = float("nan")
+    for _ in range(10):
+        out_p = xattn.flash_sca(q, k, v_p, chunk_size=128, bos_mask=bos)
+        assert torch.isnan(out_p[0, :32, :, 0]).all()
+        assert torch.isnan(out_p[0, 32:96, :, 1]).all()
+        assert not torch.isnan(out_p[0, 32:96, :, 0]).any()
+        assert torch.equal(_bf16_bits(out_p[:, 96:]), _bf16_bits(out_ref[:, 96:]))
+
+
+def test_flash_sca_128key_pipe_split_prev_map():
+    """128-key PipeForwardKernel (D=64, Dv=256) with 64-row prev_k/prev_v resolves each 64-row box independently."""
+    _require_cuda()
+    device = torch.device("cuda")
+    torch.manual_seed(101)
+    q = torch.randn((1, 128, 4, 64), dtype=torch.bfloat16, device=device) * 0.5
+    k = torch.randn((1, 128, 2, 64), dtype=torch.bfloat16, device=device) * 0.5
+    v = torch.randn((1, 128, 2, 256), dtype=torch.bfloat16, device=device) * 0.5
+    prev_k = torch.randn((1, 64, 2, 64), dtype=torch.bfloat16, device=device) * 0.5
+    prev_v = torch.randn((1, 64, 2, 256), dtype=torch.bfloat16, device=device) * 0.5
+    scale = 1.0 / math.sqrt(64)
+    out = xattn.flash_sca(q, k, v, prev_k=prev_k, prev_v=prev_v, chunk_size=64, scale=scale)
+    # Reference using generic path (high_precision_level=1) over the same 64-row prev prefix.
+    out_ref = xattn.flash_sca(
+        q, k, v, prev_k=prev_k, prev_v=prev_v, chunk_size=64, scale=scale, high_precision_level=1
+    )
+    torch.testing.assert_close(out.float(), out_ref.float(), atol=2e-2, rtol=2e-2)
 
 
 @pytest.mark.parametrize("dim,high_prec", [(64, 0), (128, 1), (256, 0)])
@@ -195,7 +572,9 @@ def test_softdelta_unaligned_bos_v_nan_isolation(mode):
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("regime", ["all_nan", "single_qnan", "neg_qnan", "snan", "inf_pos_neg", "v_nan"])
+@pytest.mark.parametrize(
+    "regime", ["all_nan", "single_qnan", "neg_qnan", "snan", "inf_pos_neg", "pure_posinf", "v_nan"]
+)
 def test_native_causal_reader_nan_propagation(dtype, regime):
     """Native causal reader must never silently launder NaN/Inf scores or values into zeros."""
     _require_cuda()
@@ -231,6 +610,11 @@ def test_native_causal_reader_nan_propagation(dtype, regime):
         k[:, 0, :, 0] = float("inf")
         q[:, 0, :, 1] = float("-inf")
         k[:, 0, :, 1] = float("inf")
+    elif regime == "pure_posinf":
+        q[:, 0, :, :] = 0.0
+        k[:, 0, :, :] = 0.0
+        q[:, 0, :, 0] = 1.0
+        k[:, 0, :, 0] = float("inf")
     elif regime == "v_nan":
         v[:, 0, :, 0] = float("nan")
 
@@ -316,3 +700,52 @@ def test_native_causal_reader_strict_past_empty_row_and_healthy_parity():
     torch.testing.assert_close(dq.float(), dq_ref.float(), atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(dk.float(), dk_ref.float(), atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(dv.float(), dv_ref.float(), atol=2e-2, rtol=2e-2)
+
+
+def test_native_causal_reader_neginf_prefix_and_max_finite_bf16():
+    """Reader must recover from a 16-key all--Inf prefix and never overflow max-finite BF16 numerators."""
+    _require_cuda()
+    device = torch.device("cuda")
+    # 1. 17 admitted keys: scores [-Inf]*16 followed by 0, V[16] = 1 -> out = 1, lse = 0, dv[16] = dy.
+    q = torch.zeros((1, 17, 2, 16), dtype=torch.bfloat16, device=device)
+    k = torch.zeros((1, 17, 2, 16), dtype=torch.bfloat16, device=device)
+    v = torch.zeros((1, 17, 2, 16), dtype=torch.bfloat16, device=device)
+    dy = torch.zeros((1, 17, 2, 16), dtype=torch.bfloat16, device=device)
+    q[:, 16, :, 0] = 1.0
+    k[:, :16, :, 0] = float("-inf")
+    k[:, 16, :, 0] = 0.0
+    v[:, 16, :, :] = 1.0
+    dy[:, 16, :, :] = 2.0
+    out, lse = xattn_cuda.ops._native_attention_fwd(
+        q, k, v, 1.0, None, None, None, None, False, 0, None
+    )
+    torch.testing.assert_close(out[0, 16].float(), torch.ones((2, 16), device=device))
+    torch.testing.assert_close(lse[0, :, 16], torch.zeros(2, device=device))
+    _, _, dv, _, _ = xattn_cuda.ops._native_attention_bwd(
+        dy, q, k, v, out, lse, 1.0, None, None, None, None, False, 0, True
+    )
+    torch.testing.assert_close(dv[0, 16].float(), torch.full((2, 16), 2.0, device=device))
+
+    # Terminal all--Inf row (only 16 keys, all -Inf): out = NaN (0/0), lse = -Inf.
+    out_t, lse_t = xattn_cuda.ops._native_attention_fwd(
+        q[:, :16], k[:, :16], v[:, :16], 1.0, None, None, None, None, False, 0, None
+    )
+    # Row 15 has q = 0; set q[0, 15, :, 0] = 1 so all 16 scores are -Inf.
+    q_t = q[:, :16].clone()
+    q_t[:, 15, :, 0] = 1.0
+    out_t, lse_t = xattn_cuda.ops._native_attention_fwd(
+        q_t, k[:, :16], v[:, :16], 1.0, None, None, None, None, False, 0, None
+    )
+    assert torch.isnan(out_t[0, 15]).all()
+    assert torch.isneginf(lse_t[0, :, 15]).all()
+
+    # 2. Two equal scores with identical max-finite BF16 values must return max-finite BF16 (no FP32 numerator overflow).
+    max_bf16 = torch.tensor(0x7F7F, dtype=torch.uint16, device=device).view(torch.bfloat16)
+    q_m = torch.zeros((1, 2, 2, 16), dtype=torch.bfloat16, device=device)
+    k_m = torch.zeros((1, 2, 2, 16), dtype=torch.bfloat16, device=device)
+    v_m = torch.empty((1, 2, 2, 16), dtype=torch.bfloat16, device=device).fill_(max_bf16.item())
+    out_m, _ = xattn_cuda.ops._native_attention_fwd(
+        q_m, k_m, v_m, 1.0, None, None, None, None, False, 0, None
+    )
+    assert torch.isfinite(out_m[0, 1]).all(), f"Max-finite BF16 numerator overflowed: {out_m[0, 1, 0, :4]}"
+    assert torch.equal(_bf16_bits(out_m[0, 1]), _bf16_bits(v_m[0, 1]))

@@ -38,6 +38,8 @@ static_assert(!SCA_H36_SEP_DS || !K2_LATE_S, "H36 SEP_DS requires baseline S sch
 #endif
 #include "flash_sca/native/fused_cohort.cuh"
 static_assert(!SCA_H36_SEP_DS || SCA_H36_FP16_DQ, "SEP_DS is isolated to H36");
+static_assert(!SCA_H36_FP16_DQ || SCA_H36_SEP_DS,
+              "H36 requires SCA_H36_SEP_DS=1 for partial-tile non-finite isolation");
 #ifndef K2_CHUNK32
 #define K2_CHUNK32 1
 #endif
@@ -149,6 +151,20 @@ __device__ __forceinline__ float K2SynthProb(uint32_t p_pos, uint32_t p_nan, int
   if ((p_nan >> x) & 1u) return __int_as_float(0x7fc00000);
   return ((p_pos >> x) & 1u) ? 1.f : 0.f;
 }
+__device__ __forceinline__ void K2ExtractProbMasks(const uint32_t (&packed)[16],
+                                                   uint32_t& p_pos, uint32_t& p_nan) {
+  uint32_t pm = 0u, nm = 0u;
+#pragma unroll
+  for (int x = 0; x < 32; ++x) {
+    const uint16_t bits = static_cast<uint16_t>(
+        (x & 1) ? (packed[x >> 1] >> 16) : (packed[x >> 1] & 0xffffu));
+    const float pb = __bfloat162float(__ushort_as_bfloat16(bits));
+    if (isnan(pb)) nm |= (1u << x);
+    else if (pb > 0.f) pm |= (1u << x);
+  }
+  p_pos = pm;
+  p_nan = nm;
+}
 __device__ __forceinline__ const __nv_bfloat16* K2OrigKeyPtr(const Params& p, int batch, int hk, int key_idx) {
   if (p.prev_length > 0 && key_idx < p.prev_length) {
     const Operand& op = p.prev_k;
@@ -230,17 +246,28 @@ __device__ __forceinline__ void K2CoreBody(
     const int fmt = BwdTok<E>::kFormat;
     const uint32_t sid = MakeInstrDesc(fmt, 128, 128, 0, 0);
     const uint32_t gid = MakeInstrDesc(fmt, 128, 128, 0, 1);
+    bool bars_inited = false;
     for (;;) {
       if (warp == 12 && lane == 0) {
-        *claimed = atomicAdd(sc.counter, 1u);
-        for (int i = 0; i < A::Count; ++i) {
-          int cnt = 1;
-          if (i == A::PF || i == A::DSF) cnt = 256;
-          else if (i == A::DQDrained || i == A::SliceReady00 || i == A::SliceReady01 ||
-                   i == A::SliceReady10 || i == A::SliceReady11) cnt = 128;
-          MbarInit(bar(i), cnt);
+        const int next_task = atomicAdd(sc.counter, 1u);
+        *claimed = next_task;
+        if (bars_inited) {
+          for (int i = 0; i < A::Count; ++i) {
+            asm volatile("mbarrier.inval.shared::cta.b64 [%0];" :: "r"(bar(i)) : "memory");
+          }
+          bars_inited = false;
         }
-        MbarInitFence();
+        if (next_task < total_tasks) {
+          for (int i = 0; i < A::Count; ++i) {
+            int cnt = 1;
+            if (i == A::PF || i == A::DSF) cnt = 256;
+            else if (i == A::DQDrained || i == A::SliceReady00 || i == A::SliceReady01 ||
+                     i == A::SliceReady10 || i == A::SliceReady11) cnt = 128;
+            MbarInit(bar(i), cnt);
+          }
+          MbarInitFence();
+          bars_inited = true;
+        }
       }
       K2AllSync();
       const int task = *claimed;
@@ -844,7 +871,10 @@ __device__ __forceinline__ void K2CoreBody(
             float* dl = dl_base + (K2_DOUBLE_DL ? (st * 128) : 0);
             int nqt, ngh;
             const bool has_next = K2NextRound(pairs, p.group, qt, gh, nqt, ngh);
-            if (tid < 128) { nl[tid] = isfinite(raw_l) ? -raw_l * pt::kLog2e : -INFINITY; dl[tid] = raw_d; }
+            if (tid < 128) {
+              nl[tid] = isnan(raw_l) ? raw_l : (isfinite(raw_l) ? -raw_l * pt::kLog2e : -INFINITY);
+              dl[tid] = raw_d;
+            }
             if (tid == 0) *sm_nf_q = 0u;
             K2PackSync();
             if (tid < 128 && has_next) {
@@ -880,17 +910,8 @@ __device__ __forceinline__ void K2CoreBody(
               if (full_tile) kvr128::PStageFullInPlace<E>(pe[blk], nl + q0, p.scale_log2, packed);
               else {
                 kvr128::PStageVmInPlace<E>(pe[blk], nl + q0, vm[blk], p.scale_log2, packed);
-                uint32_t pm = 0u, nm = 0u;
-#pragma unroll
-                for (int x = 0; x < 32; ++x) {
-                  const uint16_t bits = static_cast<uint16_t>(
-                      (x & 1) ? (packed[x >> 1] >> 16) : (packed[x >> 1] & 0xffffu));
-                  const float pb = __bfloat162float(__ushort_as_bfloat16(bits));
-                  if (isnan(pb)) nm |= (1u << x);
-                  else if (pb > 0.f) pm |= (1u << x);
-                }
-                if (blk == 0) { p_pos0 = pm; p_nan0 = nm; }
-                else { p_pos1 = pm; p_nan1 = nm; }
+                if (blk == 0) K2ExtractProbMasks(packed, p_pos0, p_nan0);
+                else K2ExtractProbMasks(packed, p_pos1, p_nan1);
               }
               dkpipe::TmemStore16(lane_base | (tb + 256 + q0), packed);
             }
@@ -902,17 +923,8 @@ __device__ __forceinline__ void K2CoreBody(
               if (full_tile) kvr128::PStageFullInPlace<E>(pe[blk], nl + q0, p.scale_log2, packed);
               else {
                 kvr128::PStageVmInPlace<E>(pe[blk], nl + q0, vm[blk], p.scale_log2, packed);
-                uint32_t pm = 0u, nm = 0u;
-#pragma unroll
-                for (int x = 0; x < 32; ++x) {
-                  const uint16_t bits = static_cast<uint16_t>(
-                      (x & 1) ? (packed[x >> 1] >> 16) : (packed[x >> 1] & 0xffffu));
-                  const float pb = __bfloat162float(__ushort_as_bfloat16(bits));
-                  if (isnan(pb)) nm |= (1u << x);
-                  else if (pb > 0.f) pm |= (1u << x);
-                }
-                if (blk == 0) { p_pos0 = pm; p_nan0 = nm; }
-                else { p_pos1 = pm; p_nan1 = nm; }
+                if (blk == 0) K2ExtractProbMasks(packed, p_pos0, p_nan0);
+                else K2ExtractProbMasks(packed, p_pos1, p_nan1);
               }
               dkpipe::TmemStore16(lane_base | (tb + 256 + q0), packed);
             }
@@ -1070,11 +1082,8 @@ __device__ __forceinline__ void K2CoreBody(
 #else
             FenceProxyAsyncShared(); TmemFenceBeforeSync(); dvpipe::MbarArrive(bar(A::DSF));
 #endif
-#if !K2_DOUBLE_DL
+            // Always synchronize pack warps before the next round overwrites shared nl[].
             K2PackSync();
-#elif SCA_H36_SEP_DS
-            if (!full_tile) K2PackSync();
-#endif
           }
         }
       }

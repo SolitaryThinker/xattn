@@ -733,22 +733,26 @@ __global__ void __launch_bounds__(
       // is defined after the reduction), and it would only repeat this: no empty-bar wait (step 0
       // is the ring's first use), the same box layout, the same maps.
       const int64_t kb0 = static_cast<int64_t>(kTopTile) * Pl::kKeys;
-      const CUtensorMap* kmap;
-      const CUtensorMap* vmap;
-      int row0;
-      ResolveKeyMap(lp, kb0, &kmap, &vmap, &row0);
       MbarArriveExpectTx(bar(Pl::kBarKFull), static_cast<uint32_t>(Pl::kKTileBytes));
-      for (int s = 0; s < Pl::kPipeSlabs; ++s) {
-        for (int kx = 0; kx < Pl::kKeys / 64; ++kx) {
+      for (int kx = 0; kx < Pl::kKeys / 64; ++kx) {
+        const CUtensorMap* kmap;
+        const CUtensorMap* vmap;
+        int row0;
+        ResolveKeyMap(lp, kb0 + kx * 64, &kmap, &vmap, &row0);
+        for (int s = 0; s < Pl::kPipeSlabs; ++s) {
           TmaLoad4D(sk + s * Pl::kKvSlabBytes + kx * 8192, kmap, bar(Pl::kBarKFull), s * 64,
-                    static_cast<int>(kvh), row0 + kx * 64, static_cast<int>(b));
+                    static_cast<int>(kvh), row0, static_cast<int>(b));
         }
       }
       MbarArriveExpectTx(bar(Pl::kBarVFull), static_cast<uint32_t>(Pl::kVTileBytes));
-      for (int s = 0; s < Pl::kPipeSlabsV; ++s) {
-        for (int kx = 0; kx < Pl::kKeys / 64; ++kx) {
+      for (int kx = 0; kx < Pl::kKeys / 64; ++kx) {
+        const CUtensorMap* kmap;
+        const CUtensorMap* vmap;
+        int row0;
+        ResolveKeyMap(lp, kb0 + kx * 64, &kmap, &vmap, &row0);
+        for (int s = 0; s < Pl::kPipeSlabsV; ++s) {
           TmaLoad4D(sv + s * Pl::kKvSlabBytes + kx * 8192, vmap, bar(Pl::kBarVFull), s * 64,
-                    static_cast<int>(kvh), row0 + kx * 64, static_cast<int>(b));
+                    static_cast<int>(kvh), row0, static_cast<int>(b));
         }
       }
     }
@@ -896,10 +900,7 @@ __global__ void __launch_bounds__(
           const int empty_bar = (is_k ? Pl::kBarKEmpty : Pl::kBarVEmpty) + st;
           // The stage's previous reader (S(j - kKS) for K, PV(j - 2) for V) has completed.
           if (j >= stages) MbarWait(bar(empty_bar), static_cast<uint32_t>(((j - stages) / stages) & 1));
-          const CUtensorMap* kmap;
-          const CUtensorMap* vmap;
-          int row0;
-          ResolveKeyMap(lp, static_cast<int64_t>(t1 - j) * Pl::kKeys, &kmap, &vmap, &row0);
+          const int64_t kb = static_cast<int64_t>(t1 - j) * Pl::kKeys;
           const int slabs = is_k ? Pl::kPipeSlabs : Pl::kPipeSlabsV;
           const int tile_bytes = is_k ? Pl::kKTileBytes : Pl::kVTileBytes;
           unsigned char* const dst = (is_k ? sk : sv) + st * (is_k ? Pl::kKTileBytes : Pl::kVStageBytes);
@@ -908,11 +909,16 @@ __global__ void __launch_bounds__(
           // kKeys-wide slab needs kKeys / 64 boxes, placed so the keys stay contiguous - box kx
           // lands at +kx * 64 * 128 B, which is exactly row 64 * kx of the slab, because the box
           // is 64 rows of 128 B with no padding and 8192 B is a whole number of 1024 B swizzle
-          // periods. The UMMA descriptors below then read the slab as one kKeys-row tile.
-          for (int s = 0; s < slabs; ++s) {
-            for (int kx = 0; kx < Pl::kKeys / 64; ++kx) {
+          // periods. Resolve each 64-row box independently so an unpacked 64-row prev prefix
+          // straddling a 128-key stage selects the right map for each half.
+          for (int kx = 0; kx < Pl::kKeys / 64; ++kx) {
+            const CUtensorMap* kmap;
+            const CUtensorMap* vmap;
+            int row0;
+            ResolveKeyMap(lp, kb + kx * 64, &kmap, &vmap, &row0);
+            for (int s = 0; s < slabs; ++s) {
               TmaLoad4D(dst + s * Pl::kKvSlabBytes + kx * 8192, is_k ? kmap : vmap, bar(full_bar),
-                        s * 64, static_cast<int>(kvh), row0 + kx * 64, static_cast<int>(b));
+                        s * 64, static_cast<int>(kvh), row0, static_cast<int>(b));
             }
           }
         };
@@ -1310,10 +1316,10 @@ __global__ void __launch_bounds__(
               for (int x = 0; x < 16; ++x) {
                 const float2 p0 = Fmul2(make_float2(o[2 * x], o[2 * x + 1]), a2);
                 const float2 p1 = Fmul2(make_float2(o[32 + 2 * x], o[32 + 2 * x + 1]), a2);
-                w0[2 * x] = __float_as_uint((clear && !isnan(o[2 * x])) ? 0.f : p0.x);
-                w0[2 * x + 1] = __float_as_uint((clear && !isnan(o[2 * x + 1])) ? 0.f : p0.y);
-                w1[2 * x] = __float_as_uint((clear && !isnan(o[32 + 2 * x])) ? 0.f : p1.x);
-                w1[2 * x + 1] = __float_as_uint((clear && !isnan(o[32 + 2 * x + 1])) ? 0.f : p1.y);
+                w0[2 * x] = __float_as_uint((clear && isfinite(o[2 * x])) ? 0.f : p0.x);
+                w0[2 * x + 1] = __float_as_uint((clear && isfinite(o[2 * x + 1])) ? 0.f : p0.y);
+                w1[2 * x] = __float_as_uint((clear && isfinite(o[32 + 2 * x])) ? 0.f : p1.x);
+                w1[2 * x + 1] = __float_as_uint((clear && isfinite(o[32 + 2 * x + 1])) ? 0.f : p1.y);
               }
               TmemStore32(lane_base | (tbase + Pl::kOCol + ocol0 + c), w0);
               TmemStore32(lane_base | (tbase + Pl::kOCol + ocol0 + c + 32), w1);
@@ -1329,8 +1335,8 @@ __global__ void __launch_bounds__(
 #pragma unroll
               for (int x = 0; x < 16; ++x) {
                 const float2 p0 = Fmul2(make_float2(o[2 * x], o[2 * x + 1]), a2);
-                w0[2 * x] = __float_as_uint((clear && !isnan(o[2 * x])) ? 0.f : p0.x);
-                w0[2 * x + 1] = __float_as_uint((clear && !isnan(o[2 * x + 1])) ? 0.f : p0.y);
+                w0[2 * x] = __float_as_uint((clear && isfinite(o[2 * x])) ? 0.f : p0.x);
+                w0[2 * x + 1] = __float_as_uint((clear && isfinite(o[2 * x + 1])) ? 0.f : p0.y);
               }
               TmemStore32(lane_base | (tbase + Pl::kOCol + ocol0 + c), w0);
             }
@@ -1341,7 +1347,7 @@ __global__ void __launch_bounds__(
             if (h == 0) {
               const uint32_t la = lane_base | (tbase + Pl::kLCol);
               const float l = Ld1(la);
-              St1(la, clear ? 0.f : l * a);
+              St1(la, (clear && isfinite(l)) ? 0.f : l * a);
             }
           }
         }
@@ -1428,7 +1434,8 @@ __global__ void __launch_bounds__(
         NamedSync(1 + g, 64);
         lsum = lsum + xb[(1 - h) * kPipeRows + row];
       }
-      const float inv = lsum > 0.f ? 1.f / lsum : 0.f;
+      const bool nan_row = live && (isnan(lsum) || isnan(m_used));
+      const float inv = nan_row ? __int_as_float(0x7fc00000) : (lsum > 0.f ? 1.f / lsum : 0.f);
       if constexpr (!Pl::kRowSumMma) {
         MbarWait(bar(Pl::kBarPv + (n - 1) % kSB), static_cast<uint32_t>(((n - 1) / kSB) & 1));
         TmemFenceAfterSync();
@@ -1556,7 +1563,8 @@ __global__ void __launch_bounds__(
       if (live) {
         if (h == 0 && p.lse != nullptr) {
           p.lse[(b * p.query_heads + hq) * p.q_length + i] =
-              lsum > 0.f ? 0.6931471805599453f * m_used + __logf(lsum) : -INFINITY;
+              nan_row ? __int_as_float(0x7fc00000)
+                      : (lsum > 0.f ? 0.6931471805599453f * m_used + __logf(lsum) : -INFINITY);
         }
       } else {
         // Empty row. The staged (one-CTA) path has already zeroed its bytes in the tile that the
@@ -1590,9 +1598,6 @@ __global__ void __launch_bounds__(
 //   - Inter-tile overlap: epilogue stages O into `sv`, freeing `sq` as soon as S(n-1) completes
 //     so Producer prefetches Q(T+1) + K0(T+1) and MMA issues S0(T+1) DURING Epilogue(T)
 //   - Warp-uniform softmax fast paths (warp_no_vis skip, warp_all_vis Ffma2, half-tile skip)
-// Self-resetting persistent work-stealing counters (zero workspace, zero memset kernel).
-static __device__ unsigned int g_fwd_work_counter = 0u;
-static __device__ unsigned int g_fwd_done_ctas = 0u;
 
 struct PersistTileInfo {
   int32_t b;
@@ -1828,8 +1833,7 @@ __global__ void __launch_bounds__(32 * 6, 2)
       RingPos<Pl::kVS> v_pos;
       int k_step = 0;
       int v_step = 0;
-      unsigned int* const cnt_ptr =
-          (lp.maps.fwd_counter != nullptr) ? lp.maps.fwd_counter : &g_fwd_work_counter;
+      unsigned int* const cnt_ptr = lp.maps.fwd_counter;
       // Measured and not kept (bbq_mean_fwd kernel, one job): taking the LJF list from both ends
       // (half the grid from the back, so an SM pairs a long tile with a short one) +1.5%; claiming
       // the next tile one tile early and prefetching its Q and first K/V tiles into L2 +2%.
@@ -2225,10 +2229,10 @@ __global__ void __launch_bounds__(32 * 6, 2)
             for (int x = 0; x < 16; ++x) {
               const float2 p0 = Fmul2(make_float2(o[2 * x], o[2 * x + 1]), a2);
               const float2 p1 = Fmul2(make_float2(o[32 + 2 * x], o[32 + 2 * x + 1]), a2);
-              w0[2 * x] = __float_as_uint((clear && !isnan(o[2 * x])) ? 0.f : p0.x);
-              w0[2 * x + 1] = __float_as_uint((clear && !isnan(o[2 * x + 1])) ? 0.f : p0.y);
-              w1[2 * x] = __float_as_uint((clear && !isnan(o[32 + 2 * x])) ? 0.f : p1.x);
-              w1[2 * x + 1] = __float_as_uint((clear && !isnan(o[32 + 2 * x + 1])) ? 0.f : p1.y);
+              w0[2 * x] = __float_as_uint((clear && isfinite(o[2 * x])) ? 0.f : p0.x);
+              w0[2 * x + 1] = __float_as_uint((clear && isfinite(o[2 * x + 1])) ? 0.f : p0.y);
+              w1[2 * x] = __float_as_uint((clear && isfinite(o[32 + 2 * x])) ? 0.f : p1.x);
+              w1[2 * x + 1] = __float_as_uint((clear && isfinite(o[32 + 2 * x + 1])) ? 0.f : p1.y);
             }
             TmemStore32(lane_base | (tbase + Pl::kOCol + c), w0);
             TmemStore32(lane_base | (tbase + Pl::kOCol + c + 32), w1);
@@ -2291,7 +2295,8 @@ __global__ void __launch_bounds__(32 * 6, 2)
       }
 
       // -------------------------------------------------------------- Epilogue (stages into sv!)
-      const float inv = lsum > 0.f ? 1.f / lsum : 0.f;
+      const bool nan_row = live && (isnan(lsum) || isnan(m_used));
+      const float inv = nan_row ? __int_as_float(0x7fc00000) : (lsum > 0.f ? 1.f / lsum : 0.f);
       if (ti.n > 0 && have_prev) {
         MbarWait(bar(Pl::kBarPv + sm_prev.st), sm_prev.ph);
         have_prev = false;
@@ -2351,7 +2356,9 @@ __global__ void __launch_bounds__(32 * 6, 2)
       }
       if (row_in_range && p.lse != nullptr) {
         p.lse[(int64_t(ti.b) * p.query_heads + ti.hq) * p.q_length + i] =
-            (live && lsum > 0.f) ? (0.6931471805599453f * m_used + __logf(lsum)) : -INFINITY;
+            nan_row ? __int_as_float(0x7fc00000)
+                    : ((live && lsum > 0.f) ? (0.6931471805599453f * m_used + __logf(lsum))
+                                            : -INFINITY);
       }
       if (row == 0) {
         TmaStoreWaitRead();
@@ -2366,13 +2373,6 @@ __global__ void __launch_bounds__(32 * 6, 2)
   __syncthreads();
   TmemFenceAfterSync();
   if (warp == Pl::kMmaWarp) TmemDealloc(tbase, Pl::kAllocCols);
-  if (lp.maps.fwd_counter == nullptr && tid == 0) {
-    __threadfence();
-    if (atomicAdd(&g_fwd_done_ctas, 1u) == gridDim.x - 1u) {
-      atomicExch(&g_fwd_work_counter, 0u);
-      atomicExch(&g_fwd_done_ctas, 0u);
-    }
-  }
 }
 
 // ---------------------------------------------------------------- host
@@ -2598,9 +2598,33 @@ int LaunchPipePersistentConfig(const UmmaLaunchParams& lp, cudaStream_t stream) 
   const int total_tiles = static_cast<int>(total64);
   const int max_ctas = num_sms * Pl::kCtasPerSm;
   const int grid_x = total_tiles < max_ctas ? total_tiles : max_ctas;
+  struct ScopedFwdCounter {
+    unsigned int* ptr = nullptr;
+    cudaStream_t stream = nullptr;
+    bool owned = false;
+    ~ScopedFwdCounter() {
+      if (owned && ptr != nullptr) (void)cudaFreeAsync(ptr, stream);
+    }
+  };
+  ScopedFwdCounter owned_counter;
+  UmmaLaunchParams lp_use = lp;
+  if (lp_use.maps.fwd_counter == nullptr) {
+    if (cudaMallocAsync(reinterpret_cast<void**>(&owned_counter.ptr), sizeof(unsigned int),
+                        stream) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return 2;
+    }
+    owned_counter.stream = stream;
+    owned_counter.owned = true;
+    if (cudaMemsetAsync(owned_counter.ptr, 0, sizeof(unsigned int), stream) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return 2;
+    }
+    lp_use.maps.fwd_counter = owned_counter.ptr;
+  }
   (void)cudaGetLastError();
   kernel<<<static_cast<unsigned>(grid_x), threads, smem_bytes, stream>>>(
-      lp, kRescaleThreshold, total_tiles);
+      lp_use, kRescaleThreshold, total_tiles);
   const cudaError_t launch_err = cudaGetLastError();
   if (launch_err != cudaSuccess) {
     PostAttemptErrorSlot() = launch_err;

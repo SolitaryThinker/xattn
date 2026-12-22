@@ -118,13 +118,13 @@ __device__ __forceinline__ RoundStat LoadRoundStat(const KvPipeLaunch& L, int64_
   if (kComp && c.gh == p.group) {
     const int64_t idx = (b * p.kv_heads + hk) * p.q_length + ic;
     const float lse = L.comp.lse != nullptr ? L.comp.lse[idx] : -INFINITY;
-    st.nlse2 = isfinite(lse) ? -lse * pt::kLog2e : -INFINITY;
+    st.nlse2 = isnan(lse) ? lse : (isfinite(lse) ? -lse * pt::kLog2e : -INFINITY);
     st.delta = L.comp.delta != nullptr ? L.comp.delta[idx] : 0.f;
   } else {
     const int64_t hq = hk * p.group + c.gh;
     const int64_t idx = (b * p.query_heads + hq) * p.q_length + ic;
     const float lse = p.lse_in != nullptr ? p.lse_in[idx] : -INFINITY;
-    st.nlse2 = isfinite(lse) ? -lse * pt::kLog2e : -INFINITY;
+    st.nlse2 = isnan(lse) ? lse : (isfinite(lse) ? -lse * pt::kLog2e : -INFINITY);
     st.delta = p.delta != nullptr ? p.delta[idx] : 0.f;
   }
   return st;

@@ -29,10 +29,15 @@ struct alignas(32) TileStorage {
   alignas(32) float dp[kTile * kTile];
   float probability[kTile * kTile];
   float ds[kTile * kTile];
-  float accum0[kTile * kWidth];
-  float accum1[kTile * kWidth];
+  union {
+    struct {
+      float accum0[kTile * kWidth];
+      float accum1[kTile * kWidth];
+    };
+    double accum_fwd[kTile * kWidth];
+  };
   float maximum[kTile];
-  float normalizer[kTile];
+  double normalizer[kTile];
   float rescale[kTile];
   uint16_t admitted_mask[kTile];
   uint8_t has_admitted[kTile];
@@ -163,7 +168,7 @@ template <typename E>
 __device__ __forceinline__ void InitNormalizer(TileStorage<E>& sm) {
   if (threadIdx.x < kTile) {
     sm.maximum[threadIdx.x] = -CUDART_INF_F;
-    sm.normalizer[threadIdx.x] = 0.0f;
+    sm.normalizer[threadIdx.x] = 0.0;
     sm.rescale[threadIdx.x] = 0.0f;
     sm.admitted_mask[threadIdx.x] = 0u;
     sm.has_admitted[threadIdx.x] = 0u;
@@ -178,7 +183,8 @@ __device__ __forceinline__ void UpdateNormalizer(
   const int row = threadIdx.x;
   if (row < kTile) {
     const bool prev_any = sm.has_admitted[row] != 0u;
-    float maximum = sm.maximum[row];
+    const float prev_max = sm.maximum[row];
+    float maximum = prev_max;
     bool any = prev_any;
     uint16_t mask = 0u;
     for (int j = 0; j < kTile; ++j) {
@@ -190,15 +196,19 @@ __device__ __forceinline__ void UpdateNormalizer(
       }
     }
     const float rescale = prev_any
-        ? (mask == 0u ? 1.0f : RelativeWeight(sm.maximum[row], maximum, in.scale))
+        ? ((mask == 0u || (prev_max == -CUDART_INF_F && maximum == -CUDART_INF_F))
+               ? 1.0f
+               : RelativeWeight(prev_max, maximum, in.scale))
         : 0.0f;
-    float normalizer = prev_any ? (sm.normalizer[row] * rescale) : 0.0f;
+    double normalizer = prev_any ? (sm.normalizer[row] * double(rescale)) : 0.0;
     for (int j = 0; j < kTile; ++j) {
       const float p = ((mask >> j) & 1u) != 0u
-          ? RelativeWeight(sm.score[row * kTile + j], maximum, in.scale)
+          ? (maximum == -CUDART_INF_F
+                 ? 0.0f
+                 : RelativeWeight(sm.score[row * kTile + j], maximum, in.scale))
           : 0.0f;
       sm.probability[row * kTile + j] = p;
-      normalizer += p;
+      normalizer += double(p);
     }
     sm.maximum[row] = maximum;
     sm.normalizer[row] = normalizer;
@@ -225,7 +235,7 @@ __global__ void ReaderForwardKernel(ReaderFwdParams p) {
   const auto* v = static_cast<const E*>(in.v);
   InitNormalizer(sm);
   for (int x = threadIdx.x; x < kTile * s.value_dim; x += kThreads)
-    sm.accum0[(x / s.value_dim) * kWidth + x % s.value_dim] = 0.0f;
+    sm.accum_fwd[(x / s.value_dim) * kWidth + x % s.value_dim] = 0.0;
   __syncwarp();
   for (int64_t key0 = 0; key0 < s.k_length; key0 += kTile) {
     DotTile(sm, q, k, batch, query0, key0, head, kh,
@@ -234,7 +244,7 @@ __global__ void ReaderForwardKernel(ReaderFwdParams p) {
     for (int x = threadIdx.x; x < kTile * s.value_dim; x += kThreads) {
       const int row = x / s.value_dim;
       const int col = x % s.value_dim;
-      float value = sm.accum0[row * kWidth + col] * sm.rescale[row];
+      double value = sm.accum_fwd[row * kWidth + col] * double(sm.rescale[row]);
       uint32_t mask = sm.admitted_mask[row];
       while (mask != 0u) {
         const int j = __ffs(mask) - 1;
@@ -243,10 +253,10 @@ __global__ void ReaderForwardKernel(ReaderFwdParams p) {
         const float vv = ToFloat(
             v[Offset(batch, key0 + j, kh, s.k_length, s.kv_heads, s.value_dim) + col]);
         if (probability != 0.0f || isnan(vv) || isinf(vv)) {
-          value = Accumulate(probability, vv, value);
+          value = fma(double(probability), double(vv), value);
         }
       }
-      sm.accum0[row * kWidth + col] = value;
+      sm.accum_fwd[row * kWidth + col] = value;
     }
     __syncwarp();
   }
@@ -255,7 +265,7 @@ __global__ void ReaderForwardKernel(ReaderFwdParams p) {
     const int col = x % s.value_dim;
     if (query0 + row < s.q_length) {
       const float value = sm.has_admitted[row] != 0u
-          ? sm.accum0[row * kWidth + col] / sm.normalizer[row] : 0.0f;
+          ? static_cast<float>(sm.accum_fwd[row * kWidth + col] / sm.normalizer[row]) : 0.0f;
       const int64_t dst = Offset(batch, query0 + row, head, s.q_length, s.query_heads, s.value_dim) + col;
       static_cast<E*>(p.output)[dst] = FromFloat<E>(value);
       if (p.output_state) p.output_state[dst] = value;
@@ -265,7 +275,7 @@ __global__ void ReaderForwardKernel(ReaderFwdParams p) {
     const int row = threadIdx.x;
     p.lse[RowOffset(s, batch, head, query0 + row)] = sm.has_admitted[row] != 0u
         ? static_cast<float>(double(sm.maximum[row]) * in.scale +
-                             log(double(sm.normalizer[row])))
+                             log(sm.normalizer[row]))
         : -CUDART_INF_F;
   }
 }
@@ -304,7 +314,7 @@ __global__ void ReaderBackwardRowsKernel(ReaderBwdParams p) {
     }
     p.delta[idx] = delta;
     p.row_max[idx] = live ? sm.maximum[row] : 0.0f;
-    p.inv_normalizer[idx] = live ? 1.0f / sm.normalizer[row] : 0.0f;
+    p.inv_normalizer[idx] = live ? static_cast<float>(1.0 / sm.normalizer[row]) : 0.0f;
   }
 }
 

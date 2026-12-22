@@ -18,8 +18,8 @@ static_assert(SCA_H6_CORE_CTAS >= 0);
 namespace xattn::ops::flash_sca_native::umma {
 bool CanLaunchFusedCohort(const UmmaLaunchParams& lp, bool allow_analytic) {
   const Params& p=lp.params;
-#if SCA_H36_FP16_DQ && (SCA_H14_PERSIST || !SCA_H11_K2)
-  // H36 currently supports only the nonpersistent K2 core. Use split FP32.
+#if SCA_H36_FP16_DQ && (SCA_H14_PERSIST || !SCA_H11_K2 || !SCA_H36_SEP_DS)
+  // H36 currently supports only the nonpersistent K2 core with separated dS buffer.
   return false;
 #endif
   // Pure predicate: no CUDA API calls, allocation, or kernel launches.
