@@ -393,45 +393,81 @@ __device__ __forceinline__ float ScaledDiff(float a, float b, float scale, float
 
 // Cold FP64 fallback for a single (row, col) output element whose FP32 PV
 // accumulator overflowed or whose normalized FP32 value exceeded ElemMaxFinite<E>().
-// Computes dot products in FP32 to match forward MMA's -Inf overflow semantics,
-// preserves forward's rounded 0 * Inf = NaN for admitted non-finite V, and runs
-// online-max FP64 softmax accumulation for all finite values.
-template <typename E>
+// Walks keys in ForwardKernel's exact kBN-aligned ascending tile order, computing
+// FP32 dot products to match forward MMA's -Inf overflow semantics, preserving
+// forward's per-tile 0 * Inf = NaN and rescale-clear semantics for admitted
+// non-finite V, and accumulating softmax weights and V in FP64.
+template <typename E, int kBN>
 __device__ __forceinline__ float RecomputeOverflowedElemF64(
     const Params& p, int64_t b, int64_t hq, int64_t hk, int64_t row, int col,
-    Bounds bd, bool segments, int64_t qseg, const int64_t* kseg, float max_score) {
+    Bounds bd, bool segments, int64_t qseg, const int64_t* kseg) {
   using T = Traits<E>;
+  const int64_t lo_c = max(static_cast<int64_t>(bd.lo), int64_t{0});
+  const int64_t hi_c = min(static_cast<int64_t>(bd.hi), p.total_length - 1);
+  if (lo_c > hi_c) return 0.f;
   const E* const qrow = reinterpret_cast<const E*>(p.q.ptr) + b * p.q.batch_stride +
                         hq * p.q.head_stride + row * p.q.row_stride;
   const double scale_d = static_cast<double>(p.scale);
+  bool first_vis = true;
+  float running_max = -INFINITY;
+  bool has_nf_acc = false;
   bool has_m = false;
   double m_d = 0.0;
   double num = 0.0;
   double den = 0.0;
-  for (int64_t j = bd.lo; j <= bd.hi; ++j) {
-    if (j < 0 || j >= p.total_length) continue;
-    if (segments && kseg[j] != qseg) continue;
-    const E* const krow = KeyRow<E>(p, p.prev_k, p.k, b, j, hk);
-    const E* const vrow = KeyRow<E>(p, p.prev_v, p.v, b, j, hk);
-    if (krow == nullptr || vrow == nullptr) continue;
-    float dot = 0.f;
-    for (int d = 0; d < p.qk_dim; ++d) {
-      dot = fmaf(T::Load(qrow, d), T::Load(krow, d), dot);
+  const int64_t t_lo = lo_c / kBN;
+  const int64_t t_hi = hi_c / kBN;
+  for (int64_t t = t_lo; t <= t_hi; ++t) {
+    const int64_t j_lo = max(lo_c, t * int64_t{kBN});
+    const int64_t j_hi = min(hi_c, t * int64_t{kBN} + kBN - 1);
+    bool has_tile_max = false;
+    float tile_max = -INFINITY;
+    for (int64_t j = j_lo; j <= j_hi; ++j) {
+      if (segments && kseg[j] != qseg) continue;
+      const E* const krow = KeyRow<E>(p, p.prev_k, p.k, b, j, hk);
+      const E* const vrow = KeyRow<E>(p, p.prev_v, p.v, b, j, hk);
+      if (krow == nullptr || vrow == nullptr) continue;
+      float dot = 0.f;
+      for (int d = 0; d < p.qk_dim; ++d) {
+        dot = fmaf(T::Load(qrow, d), T::Load(krow, d), dot);
+      }
+      const float v_f = T::Load(vrow, col);
+      if (isnan(dot) || isnan(v_f)) return __int_as_float(0x7fc00000);
+      if (dot == -INFINITY) {
+        if (!isfinite(v_f)) return __int_as_float(0x7fc00000);
+        continue;
+      }
+      tile_max = has_tile_max ? fmaxf(tile_max, dot) : dot;
+      has_tile_max = true;
     }
-    const float v_f = T::Load(vrow, col);
-    if (!isfinite(v_f)) {
-      const float p_fwd =
-          (dot == -INFINITY)
-              ? 0.f
-              : T::Round(FastExp2(ScaledDiff(dot, max_score, p.scale, p.scale_log2)));
-      if (p_fwd == 0.f || isnan(v_f)) {
-        return __int_as_float(0x7fc00000);
+    if (!has_tile_max) continue;
+    const float new_max = first_vis ? tile_max : fmaxf(running_max, tile_max);
+    const float corr_fp32 =
+        first_vis ? 0.f : FastExp2(ScaledDiff(running_max, new_max, p.scale, p.scale_log2));
+    if (!first_vis && has_nf_acc && corr_fp32 == 0.f) {
+      return __int_as_float(0x7fc00000);
+    }
+    for (int64_t j = j_lo; j <= j_hi; ++j) {
+      if (segments && kseg[j] != qseg) continue;
+      const E* const krow = KeyRow<E>(p, p.prev_k, p.k, b, j, hk);
+      const E* const vrow = KeyRow<E>(p, p.prev_v, p.v, b, j, hk);
+      if (krow == nullptr || vrow == nullptr) continue;
+      float dot = 0.f;
+      for (int d = 0; d < p.qk_dim; ++d) {
+        dot = fmaf(T::Load(qrow, d), T::Load(krow, d), dot);
+      }
+      if (dot == -INFINITY) continue;
+      const float v_f = T::Load(vrow, col);
+      if (!isfinite(v_f)) {
+        const float p_fwd = T::Round(FastExp2(ScaledDiff(dot, new_max, p.scale, p.scale_log2)));
+        if (p_fwd == 0.f) return __int_as_float(0x7fc00000);
+        has_nf_acc = true;
       }
       const double dot_d = static_cast<double>(dot);
       if (!has_m || ((scale_d >= 0.0) ? (dot_d > m_d) : (dot_d < m_d))) {
         if (has_m) {
           const double corr = exp((m_d - dot_d) * scale_d);
-          num *= corr;
+          if (isfinite(num) || corr > 0.0) num *= corr;
           den *= corr;
         }
         m_d = dot_d;
@@ -440,22 +476,9 @@ __device__ __forceinline__ float RecomputeOverflowedElemF64(
       const double p_d = (dot_d == m_d) ? 1.0 : exp((dot_d - m_d) * scale_d);
       num += p_d * static_cast<double>(v_f);
       den += p_d;
-      continue;
     }
-    if (dot == -INFINITY) continue;
-    const double dot_d = static_cast<double>(dot);
-    if (!has_m || ((scale_d >= 0.0) ? (dot_d > m_d) : (dot_d < m_d))) {
-      if (has_m) {
-        const double corr = exp((m_d - dot_d) * scale_d);
-        num *= corr;
-        den *= corr;
-      }
-      m_d = dot_d;
-      has_m = true;
-    }
-    const double p_d = (dot_d == m_d) ? 1.0 : exp((dot_d - m_d) * scale_d);
-    num += p_d * static_cast<double>(v_f);
-    den += p_d;
+    running_max = new_max;
+    first_vis = false;
   }
   return den > 0.0 ? static_cast<float>(num / den) : 0.f;
 }
@@ -684,16 +707,19 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
           T::Mma(acc[2 * nv + 1], a, bf[2], bf[3]);
         }
       }
-      // Latch purely-finite PV overflow BEFORE same-tile non-finite V fixup so a sanitized
-      // same-tile -Inf V added onto an overflowed finite subtotal (+Inf) still triggers replay.
+      // Latch purely-finite PV overflow BEFORE same-tile non-finite V fixup on partial tiles
+      // (where tV was sanitized before T::Mma); on full tiles tV was not sanitized, so mark
+      // nf_acc first to avoid falsely latching on raw non-finite V.
+      if (!full) {
 #pragma unroll
-      for (int h = 0; h < 2; ++h) {
+        for (int h = 0; h < 2; ++h) {
 #pragma unroll
-        for (int i = 0; i < kDv / 8; ++i) {
-          const bool nf0 = ((nf_acc[h] >> (2 * i)) & 1ull) != 0ull;
-          const bool nf1 = ((nf_acc[h] >> (2 * i + 1)) & 1ull) != 0ull;
-          if (!nf0 && !isfinite(acc[i][2 * h])) ovf_acc[h] |= 1ull << (2 * i);
-          if (!nf1 && !isfinite(acc[i][2 * h + 1])) ovf_acc[h] |= 1ull << (2 * i + 1);
+          for (int i = 0; i < kDv / 8; ++i) {
+            const bool nf0 = ((nf_acc[h] >> (2 * i)) & 1ull) != 0ull;
+            const bool nf1 = ((nf_acc[h] >> (2 * i + 1)) & 1ull) != 0ull;
+            if (!nf0 && !isfinite(acc[i][2 * h])) ovf_acc[h] |= 1ull << (2 * i);
+            if (!nf1 && !isfinite(acc[i][2 * h + 1])) ovf_acc[h] |= 1ull << (2 * i + 1);
+          }
         }
       }
       {
@@ -760,6 +786,18 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
           }
         }
       }
+      if (full) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+#pragma unroll
+          for (int i = 0; i < kDv / 8; ++i) {
+            const bool nf0 = ((nf_acc[h] >> (2 * i)) & 1ull) != 0ull;
+            const bool nf1 = ((nf_acc[h] >> (2 * i + 1)) & 1ull) != 0ull;
+            if (!nf0 && !isfinite(acc[i][2 * h])) ovf_acc[h] |= 1ull << (2 * i);
+            if (!nf1 && !isfinite(acc[i][2 * h + 1])) ovf_acc[h] |= 1ull << (2 * i + 1);
+          }
+        }
+      }
       __syncthreads();
     }
   }
@@ -786,19 +824,21 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
       const bool nf1 = ((nf_acc[h] >> (2 * i + 1)) & 1ull) != 0ull;
       const bool ovf0 = ((ovf_acc[h] >> (2 * i)) & 1ull) != 0ull;
       const bool ovf1 = ((ovf_acc[h] >> (2 * i + 1)) & 1ull) != 0ull;
-      const bool fix0 = ovf0 || (!nf0 && (!isfinite(x) || fabsf(x) > max_e));
+      const bool fix0 =
+          ovf0 || (!nf0 && (!isfinite(x) || fabsf(x) > max_e)) || (nf0 && isnan(x));
       const bool fix1 =
-          (col + 1 < p.value_dim) && (ovf1 || (!nf1 && (!isfinite(y) || fabsf(y) > max_e)));
+          (col + 1 < p.value_dim) &&
+          (ovf1 || (!nf1 && (!isfinite(y) || fabsf(y) > max_e)) || (nf1 && isnan(y)));
       if (__builtin_expect(live && !nan_row && (fix0 || fix1), 0)) {
         const Bounds bd_h = h ? bound1 : bound0;
         const int64_t qseg_h = h ? seg1 : seg0;
         if (fix0) {
-          x = RecomputeOverflowedElemF64<E>(p, b, hq, hk, row, col, bd_h, segments, qseg_h, kseg,
-                                            row_max[h]);
+          x = RecomputeOverflowedElemF64<E, kBN>(p, b, hq, hk, row, col, bd_h, segments, qseg_h,
+                                                 kseg);
         }
         if (fix1) {
-          y = RecomputeOverflowedElemF64<E>(p, b, hq, hk, row, col + 1, bd_h, segments, qseg_h,
-                                            kseg, row_max[h]);
+          y = RecomputeOverflowedElemF64<E, kBN>(p, b, hq, hk, row, col + 1, bd_h, segments, qseg_h,
+                                                 kseg);
         }
       }
       *reinterpret_cast<uint32_t*>(reinterpret_cast<E*>(p.y) + out_row + col) = T::Pack(x, y);

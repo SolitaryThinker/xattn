@@ -1490,7 +1490,8 @@ __global__ void __launch_bounds__(
             o[2 * x + 1] = m2.y;
           }
           if (!nan_row && lsum > 0.f) {
-            UmmaFixOverflowedO<E, 32>(o, p, b, hq, kvh, i, cc, bd.lo, bd.hi, seg, qseg, kplane);
+            UmmaFixOverflowedO<E, 32, Pl::kKeys, true>(o, p, b, hq, kvh, i, cc, bd.lo, bd.hi, seg,
+                                                       qseg, kplane);
           }
           if (vec) {
             union {
@@ -1552,7 +1553,8 @@ __global__ void __launch_bounds__(
               o[2 * x + 1] = m2.y;
             }
             if (!nan_row && lsum > 0.f) {
-              UmmaFixOverflowedO<E, 32>(o, p, b, hq, kvh, i, cc, bd.lo, bd.hi, seg, qseg, kplane);
+              UmmaFixOverflowedO<E, 32, Pl::kKeys, true>(o, p, b, hq, kvh, i, cc, bd.lo, bd.hi, seg,
+                                                         qseg, kplane);
             }
             if (vec_d) {
               union {
@@ -2359,8 +2361,8 @@ __global__ void __launch_bounds__(32 * 6, 2)
               o[2 * x + 1] = m2.y;
             }
             if (!nan_row && lsum > 0.f) {
-              UmmaFixOverflowedO<E, 64>(o, p, ti.b, ti.hq, ti.kvh, i, s * 64, bd.lo, bd.hi, false,
-                                        0, nullptr);
+              UmmaFixOverflowedO<E, 64, Pl::kKeys, true>(o, p, ti.b, ti.hq, ti.kvh, i, s * 64,
+                                                         bd.lo, bd.hi, false, 0, nullptr);
             }
             if (vec_v) {
 #pragma unroll

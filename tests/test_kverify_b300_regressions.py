@@ -496,6 +496,33 @@ def test_flash_sca_generic_first_vis_and_score_diff_overflow(monkeypatch, high_p
             f"Replay overwrote required 0*Inf=NaN for tail_score={tail_score}: {out11[0, 64, :, 0]}"
         )
 
+    # 12. Full-tile V=+Inf followed by positive-correction higher-score tiles must stay +Inf (not NaN):
+    #     both FP16 cross-tile (score 0 -> 50) and BF16 3-tile (score 0 -> 50 -> 100).
+    q12f = torch.zeros((1, 65, hq, dim), dtype=torch.float16, device=device)
+    k12f = torch.zeros((1, 65, hkv, dim), dtype=torch.float16, device=device)
+    v12f = torch.zeros((1, 65, hkv, dim), dtype=torch.float16, device=device)
+    q12f[:, :, :, 0] = 1.0
+    k12f[:, 64, :, 0] = 50.0
+    v12f[:, 0, :, 0] = float("inf")
+    v12f[:, 64, :, 0] = 1.0
+    out12f = xattn.flash_sca(q12f, k12f, v12f, chunk_size=128, scale=1.0, high_precision_level=high_prec)
+    assert (out12f[0, 64, :, 0] == float("inf")).all(), (
+        f"FP16 full-tile V=+Inf + score=50 lost +Inf: {out12f[0, 64, :, 0]}"
+    )
+
+    q12b = torch.zeros((1, 129, hq, dim), dtype=torch.bfloat16, device=device)
+    k12b = torch.zeros((1, 129, hkv, dim), dtype=torch.bfloat16, device=device)
+    v12b = torch.zeros((1, 129, hkv, dim), dtype=torch.bfloat16, device=device)
+    q12b[:, :, :, 0] = 1.0
+    k12b[:, 64, :, 0] = 50.0
+    k12b[:, 128, :, 0] = 100.0
+    v12b[:, 0, :, 0] = float("inf")
+    v12b[:, 1:63, :, 0] = 2.0**127
+    out12b = xattn.flash_sca(q12b, k12b, v12b, chunk_size=256, scale=1.0, high_precision_level=high_prec)
+    assert (out12b[0, 128, :, 0] == float("inf")).all(), (
+        f"BF16 3-tile V=+Inf + score 0->50->100 lost +Inf: {out12b[0, 128, :, 0]}"
+    )
+
 
 def test_flash_sca_generic_bwd_inf_lse_zero_probability(monkeypatch):
     """Generic backward must force P=0 on +-Inf LSE even when score=-Inf and scale=1e-100 (scale_log2==0)."""
@@ -621,7 +648,9 @@ def test_flash_sca_umma_baseline_parity_and_r128_bwd_edges(monkeypatch):
         msg="Persistent full tile collapsed distinct M+4 vs M+6 scores",
     )
 
-    # 2. Persistent row 127 FTZ-cleared finite PV overflow (score=128 at key 0, V=2^127 on 64..127, scale=ln(2) -> 32).
+    # 2. Persistent row 127 FTZ-cleared finite PV overflow (score=128 at key 0, V=2^127 on 64..127, scale=ln(2) -> 32)
+    #    plus same-tile V[0]=-Inf + V[16]=V[32]=2^127 on UMMA Persistent/Pair2 -> -Inf, and
+    #    score=128, V[0]=+Inf + V[64..127]=2^127 -> +Inf.
     qp = torch.zeros((1, 128, 4, 128), dtype=torch.bfloat16, device=device)
     kp = torch.zeros((1, 128, 4, 128), dtype=torch.bfloat16, device=device)
     vp = torch.zeros((1, 128, 4, 128), dtype=torch.bfloat16, device=device)
@@ -636,6 +665,23 @@ def test_flash_sca_umma_baseline_parity_and_r128_bwd_edges(monkeypatch):
         rtol=2e-2,
         msg="Persistent forward lost FTZ-cleared finite PV overflow (expected 32)",
     )
+    vp_inf = vp.clone()
+    vp_inf[:, 0, :, 0] = float("inf")
+    out_pinf = xattn.flash_sca(qp, kp, vp_inf, chunk_size=128, scale=math.log(2.0))
+    assert (out_pinf[0, 127, :, 0] == float("inf")).all(), (
+        f"Persistent V[0]=+Inf + overflowed finite V[64..127]=2^127 gave {out_pinf[0, 127, :, 0]}"
+    )
+    for hq_u, hkv_u in ((4, 4), (12, 4)):
+        qu = torch.zeros((1, 128, hq_u, 128), dtype=torch.bfloat16, device=device)
+        ku = torch.zeros((1, 128, hkv_u, 128), dtype=torch.bfloat16, device=device)
+        vu = torch.zeros((1, 128, hkv_u, 128), dtype=torch.bfloat16, device=device)
+        vu[:, 0, :, 0] = float("-inf")
+        vu[:, 16, :, 0] = 2.0**127
+        vu[:, 32, :, 0] = 2.0**127
+        out_u = xattn.flash_sca(qu, ku, vu, chunk_size=128, scale=1.0)
+        assert (out_u[0, 32, :, 0] == float("-inf")).all(), (
+            f"UMMA ({hq_u}/{hkv_u}) row 32 V[0]=-Inf + V[16,32]=2^127 gave {out_u[0, 32, :, 0]}"
+        )
 
     # 3. Persistent forward + R128/generic backward on sole row 0 with score=2^32, scale=0.9 -> dV[0]=1.
     for bwd_arm in (None, "generic"):
