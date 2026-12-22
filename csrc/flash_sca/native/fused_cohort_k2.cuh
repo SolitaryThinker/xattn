@@ -893,7 +893,7 @@ __device__ __forceinline__ void K2CoreBody(
             int nqt, ngh;
             const bool has_next = K2NextRound(pairs, p.group, qt, gh, nqt, ngh);
             if (tid < 128) {
-              nl[tid] = isnan(raw_l) ? raw_l : (isfinite(raw_l) ? -raw_l * pt::kLog2e : -INFINITY);
+              nl[tid] = isnan(raw_l) ? raw_l : (isfinite(raw_l) ? raw_l : INFINITY);
               dl[tid] = raw_d;
             }
             if (tid == 0) *sm_nf_q = 0u;
@@ -928,9 +928,9 @@ __device__ __forceinline__ void K2CoreBody(
 #pragma unroll
             for (int blk = 0; blk < 2; ++blk) {
               const int q0 = (warp / 4) * 64 + blk * 32; uint32_t packed[16];
-              if (full_tile) kvr128::PStageFullInPlace<E>(pe[blk], nl + q0, p.scale_log2, packed);
+              if (full_tile) kvr128::PStageFullInPlace<E>(pe[blk], nl + q0, p.scale, packed);
               else {
-                kvr128::PStageVmInPlace<E>(pe[blk], nl + q0, vm[blk], p.scale_log2, packed);
+                kvr128::PStageVmInPlace<E>(pe[blk], nl + q0, vm[blk], p.scale, packed);
                 if (blk == 0) K2ExtractProbMasks(packed, p_pos0, p_nan0);
                 else K2ExtractProbMasks(packed, p_pos1, p_nan1);
               }
@@ -941,9 +941,9 @@ __device__ __forceinline__ void K2CoreBody(
             for (int blk = 0; blk < 2; ++blk) {
               const int q0 = (warp / 4) * 64 + blk * 32; uint32_t packed[16];
               TmemLoad32(lane_base | (tb + 256 + q0), pe[blk]); TmemWaitLd();
-              if (full_tile) kvr128::PStageFullInPlace<E>(pe[blk], nl + q0, p.scale_log2, packed);
+              if (full_tile) kvr128::PStageFullInPlace<E>(pe[blk], nl + q0, p.scale, packed);
               else {
-                kvr128::PStageVmInPlace<E>(pe[blk], nl + q0, vm[blk], p.scale_log2, packed);
+                kvr128::PStageVmInPlace<E>(pe[blk], nl + q0, vm[blk], p.scale, packed);
                 if (blk == 0) K2ExtractProbMasks(packed, p_pos0, p_nan0);
                 else K2ExtractProbMasks(packed, p_pos1, p_nan1);
               }

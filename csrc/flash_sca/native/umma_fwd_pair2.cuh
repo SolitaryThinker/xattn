@@ -980,16 +980,32 @@ __global__ void __launch_bounds__(32 * 6, 2)
         uint32_t pk[32];
         float2 acc0 = make_float2(0.f, 0.f), acc1 = make_float2(0.f, 0.f);
         if (use_full) {
+          if (__builtin_expect(__all_sync(0xffffffffu, fabsf(m_used) < 4096.f), 1)) {
 #pragma unroll
-          for (int c = 0; c < kCols; c += 4) {
-            const float2 y01 = Ffma2(make_float2(s[c + 0], s[c + 1]), sl2x2, mx2);
-            const float2 y23 = Ffma2(make_float2(s[c + 2], s[c + 3]), sl2x2, mx2);
-            const float2 e01 = make_float2(Ex2(y01.x), Ex2(y01.y));
-            const float2 e23 = make_float2(Ex2(y23.x), Ex2(y23.y));
-            acc0 = Fadd2(acc0, e01);
-            acc1 = Fadd2(acc1, e23);
-            pk[c / 2] = PackOf<E>::Pack2(e01.x, e01.y);
-            pk[c / 2 + 1] = PackOf<E>::Pack2(e23.x, e23.y);
+            for (int c = 0; c < kCols; c += 4) {
+              const float2 y01 = Ffma2(make_float2(s[c + 0], s[c + 1]), sl2x2, mx2);
+              const float2 y23 = Ffma2(make_float2(s[c + 2], s[c + 3]), sl2x2, mx2);
+              const float2 e01 = make_float2(Ex2(y01.x), Ex2(y01.y));
+              const float2 e23 = make_float2(Ex2(y23.x), Ex2(y23.y));
+              acc0 = Fadd2(acc0, e01);
+              acc1 = Fadd2(acc1, e23);
+              pk[c / 2] = PackOf<E>::Pack2(e01.x, e01.y);
+              pk[c / 2 + 1] = PackOf<E>::Pack2(e23.x, e23.y);
+            }
+          } else {
+            // Large |m_used| fallback: match the masked branch's rounded Fmul2 + Fadd2 so tied
+            // maxima across full and masked tiles receive identical weight.
+#pragma unroll
+            for (int c = 0; c < kCols; c += 4) {
+              const float2 y01 = Fadd2(Fmul2(make_float2(s[c + 0], s[c + 1]), sl2x2), mx2);
+              const float2 y23 = Fadd2(Fmul2(make_float2(s[c + 2], s[c + 3]), sl2x2), mx2);
+              const float2 e01 = make_float2(Ex2(y01.x), Ex2(y01.y));
+              const float2 e23 = make_float2(Ex2(y23.x), Ex2(y23.y));
+              acc0 = Fadd2(acc0, e01);
+              acc1 = Fadd2(acc1, e23);
+              pk[c / 2] = PackOf<E>::Pack2(e01.x, e01.y);
+              pk[c / 2 + 1] = PackOf<E>::Pack2(e23.x, e23.y);
+            }
           }
         } else {
 #pragma unroll

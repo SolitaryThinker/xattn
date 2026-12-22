@@ -382,6 +382,76 @@ def test_flash_sca_generic_first_vis_and_score_diff_overflow(monkeypatch, high_p
         rtol=2e-2,
     )
 
+    # 5. Finite PV overflow cleared by FTZ ex2(-128)==0 (scale=ln(2), score 0*64 then 128, V=2^127 then 0)
+    #    must replay in FP64 -> 64*2^127/(64+2^128) = 32 (not 0).
+    k5 = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device)
+    v5 = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device)
+    k5[:, 64, :, 0] = 128.0
+    v5[:, :64, :, 0] = 2.0**127
+    out5 = xattn.flash_sca(q, k5, v5, chunk_size=128, scale=math.log(2.0), high_precision_level=high_prec)
+    torch.testing.assert_close(
+        out5[0, 64, :, 0].float(),
+        torch.full((hq,), 32.0, device=device),
+        atol=0.5,
+        rtol=2e-2,
+    )
+
+    # 6. Finite PV overflow prefix followed by admitted V=-Inf at score 1 (scale=1) must return -Inf (not NaN).
+    k6 = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device)
+    v6 = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device)
+    k6[:, 64, :, 0] = 1.0
+    v6[:, :64, :, 0] = 2.0**127
+    v6[:, 64, :, 0] = float("-inf")
+    out6 = xattn.flash_sca(q, k6, v6, chunk_size=128, scale=1.0, high_precision_level=high_prec)
+    assert (out6[0, 64, :, 0] == float("-inf")).all(), f"Expected -Inf, got {out6[0, 64, :, 0]}"
+
+    # 7. FP64 replay must preserve FP32 dot == -Inf exclusion at tiny scale (2^-160):
+    #    Q=2^100*e0, K=[0, 0, -2^100*e0], V=[2^127, 2^127, 0] -> exact output 2^127 (not 2/3 * 2^127).
+    q7 = torch.zeros((1, 3, hq, dim), dtype=torch.bfloat16, device=device)
+    k7 = torch.zeros((1, 3, hkv, dim), dtype=torch.bfloat16, device=device)
+    v7 = torch.zeros((1, 3, hkv, dim), dtype=torch.bfloat16, device=device)
+    q7[:, :, :, 0] = 2.0**100
+    k7[:, 2, :, 0] = -(2.0**100)
+    v7[:, :2, :, 0] = 2.0**127
+    out7 = xattn.flash_sca(q7, k7, v7, chunk_size=128, scale=2.0**-160, high_precision_level=high_prec)
+    torch.testing.assert_close(
+        out7[0, 2, :, 0].float(),
+        torch.full((hq,), 2.0**127, device=device),
+        atol=0.0,
+        rtol=2e-2,
+    )
+
+    # 8. Huge finite scale (3*2^126) whose scale_log2 overflows FP32 to +Inf must keep unit weight on sole key.
+    q8 = torch.zeros((1, 1, hq, dim), dtype=torch.bfloat16, device=device)
+    k8 = torch.zeros((1, 1, hkv, dim), dtype=torch.bfloat16, device=device)
+    v8 = torch.zeros((1, 1, hkv, dim), dtype=torch.bfloat16, device=device)
+    q8[:, :, :, 0] = 1.0
+    k8[:, :, :, 0] = 1.0
+    v8[:, :, :, 0] = 1.0
+    out8 = xattn.flash_sca(q8, k8, v8, chunk_size=128, scale=3.0 * (2.0**126), high_precision_level=high_prec)
+    torch.testing.assert_close(
+        out8[0, 0, :, 0].float(),
+        torch.ones(hq, device=device),
+        atol=1e-3,
+        rtol=1e-3,
+    )
+
+    # 9. FP16 constant V=65504 row with 1 score 0 and 63 scores -1.25 must not overflow FP16 store to +Inf.
+    q9 = torch.zeros((1, 64, hq, dim), dtype=torch.float16, device=device)
+    k9 = torch.zeros((1, 64, hkv, dim), dtype=torch.float16, device=device)
+    v9 = torch.zeros((1, 64, hkv, dim), dtype=torch.float16, device=device)
+    q9[:, :, :, 0] = 1.0
+    k9[:, 1:, :, 0] = -1.25
+    v9[:, :, :, 0] = 65504.0
+    out9 = xattn.flash_sca(q9, k9, v9, chunk_size=128, scale=1.0, high_precision_level=high_prec)
+    assert torch.isfinite(out9[0, 63, :, 0]).all(), f"FP16 store overflowed: {out9[0, 63, :, 0]}"
+    torch.testing.assert_close(
+        out9[0, 63, :, 0].float(),
+        torch.full((hq,), 65504.0, device=device),
+        atol=64.0,
+        rtol=1e-3,
+    )
+
 
 def test_flash_sca_generic_bwd_inf_lse_zero_probability(monkeypatch):
     """Generic backward must force P=0 on +-Inf LSE even when score=-Inf and scale=1e-100 (scale_log2==0)."""
@@ -439,6 +509,85 @@ def test_flash_sca_generic_bwd_inf_lse_zero_probability(monkeypatch):
             rtol=0.0,
             msg=f"dim={dim}: key 1 with score -Inf must have exact zero dV",
         )
+
+        # 4. Large sole key with scale=ln(2) (score=17*2^28) must not suffer FMA residual cancellation
+        #    between score*scale and rounded saved LSE: P=1, dV=2 (G=2 heads).
+        ql = torch.zeros((1, 1, 4, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+        kl = torch.zeros((1, 1, 2, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+        vl = torch.ones((1, 1, 2, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+        with torch.no_grad():
+            ql[:, :, :, 0] = 1.0
+            kl[:, :, :, 0] = 17.0 * (2.0**28)
+        out_l = xattn.flash_sca(ql, kl, vl, chunk_size=128, scale=math.log(2.0), deterministic=True)
+        out_l.backward(dy)
+        torch.testing.assert_close(
+            vl.grad.float(),
+            torch.full_like(vl, 2.0).float(),
+            atol=1e-2,
+            rtol=1e-2,
+            msg=f"dim={dim}: BwdProb FMA residual discarded sole key at score=17*2^28, scale=ln(2)",
+        )
+
+
+def test_flash_sca_umma_tied_large_scores_and_r128_bwd_edges(monkeypatch):
+    """UMMA persistent/pair2 full tiles must match masked tiles on tied large scores (-3*2^31),
+    and level-0 R128 backward must handle finite 3*2^126 LSE and mixed [0, -Inf] at scale=1e-100."""
+    _require_cuda()
+    device = torch.device("cuda")
+
+    # 1. Persistent (G=1) and Pair2 (G=3) tied large negative scores -3*2^31 across full & masked tiles.
+    for hq, hkv in ((4, 4), (12, 4)):
+        q = torch.zeros((1, 128, hq, 128), dtype=torch.bfloat16, device=device)
+        k = torch.zeros((1, 128, hkv, 128), dtype=torch.bfloat16, device=device)
+        v = torch.zeros((1, 128, hkv, 128), dtype=torch.bfloat16, device=device)
+        q[:, :, :, 0] = 1.0
+        k[:, :, :, 0] = -3.0 * (2.0**31)
+        v[:, :64, :, 0] = 1.0
+        out = xattn.flash_sca(q, k, v, chunk_size=128, scale=1.0)
+        torch.testing.assert_close(
+            out[0, 127, :, 0].float(),
+            torch.full((hq,), 0.5, device=device),
+            atol=1e-2,
+            rtol=1e-2,
+            msg=f"hq={hq},hkv={hkv}: full tile dropped tied maximum at score=-3*2^31",
+        )
+
+    # 2. Level-0 R128 UMMA backward (D=Dv=128) on finite 3*2^126 LSE and [0, -Inf] at scale=1e-100.
+    monkeypatch.setenv("XATTN_SCA_UMMA_FWD", "0")
+    monkeypatch.delenv("XATTN_SCA_BWD_ARM", raising=False)
+    qf = torch.zeros((1, 1, 4, 128), dtype=torch.bfloat16, device=device, requires_grad=True)
+    kf = torch.zeros((1, 1, 2, 128), dtype=torch.bfloat16, device=device, requires_grad=True)
+    vf = torch.ones((1, 1, 2, 128), dtype=torch.bfloat16, device=device, requires_grad=True)
+    dyf = torch.ones((1, 1, 4, 128), dtype=torch.bfloat16, device=device)
+    with torch.no_grad():
+        qf[:, :, :, 0] = 1.0
+        kf[:, :, :, 0] = 3.0 * (2.0**126)
+    out_f = xattn.flash_sca(qf, kf, vf, chunk_size=128, scale=1.0, deterministic=True)
+    out_f.backward(dyf)
+    torch.testing.assert_close(
+        vf.grad.float(),
+        torch.full_like(vf, 2.0).float(),
+        atol=1e-2,
+        rtol=1e-2,
+        msg="UMMA R128 bwd turned finite 3*2^126 LSE into zero dV",
+    )
+
+    qm = torch.zeros((1, 2, 4, 128), dtype=torch.bfloat16, device=device, requires_grad=True)
+    km = torch.zeros((1, 2, 2, 128), dtype=torch.bfloat16, device=device, requires_grad=True)
+    vm = torch.ones((1, 2, 2, 128), dtype=torch.bfloat16, device=device, requires_grad=True)
+    dym = torch.ones((1, 2, 4, 128), dtype=torch.bfloat16, device=device)
+    with torch.no_grad():
+        qm[:, :, :, 0] = 1.0
+        km[:, 1, :, 0] = float("-inf")
+    out_m = xattn.flash_sca(qm, km, vm, chunk_size=128, scale=1e-100, deterministic=True)
+    out_m.backward(dym)
+    assert torch.isfinite(vm.grad).all(), "UMMA R128 bwd produced NaN dV on [0, -Inf] at scale=1e-100"
+    torch.testing.assert_close(
+        vm.grad[0, 1].float(),
+        torch.zeros((2, 128), device=device),
+        atol=0.0,
+        rtol=0.0,
+    )
 
 
 def test_softdelta_default_stream_backward_join():

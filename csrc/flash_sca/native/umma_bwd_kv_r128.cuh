@@ -100,7 +100,7 @@ __device__ __forceinline__ void NextR(const Params& p, int64_t b, int64_t kb, in
 
 // Per-head stats (negated lse2, delta) loaded every round; bounds loaded only when tile changes.
 struct RoundStat {
-  float nlse2 = -INFINITY;  // -lse * log2(e), or -INFINITY when non-finite (ex2(-inf) = 0)
+  float nlse2 = INFINITY;  // natural-log lse (or +INFINITY for +/-Inf sentinel, NaN preserved)
   float delta = 0.f;
 };
 struct RoundBounds {
@@ -118,13 +118,13 @@ __device__ __forceinline__ RoundStat LoadRoundStat(const KvPipeLaunch& L, int64_
   if (kComp && c.gh == p.group) {
     const int64_t idx = (b * p.kv_heads + hk) * p.q_length + ic;
     const float lse = L.comp.lse != nullptr ? L.comp.lse[idx] : -INFINITY;
-    st.nlse2 = isnan(lse) ? lse : (isfinite(lse) ? -lse * pt::kLog2e : -INFINITY);
+    st.nlse2 = isnan(lse) ? lse : (isfinite(lse) ? lse : INFINITY);
     st.delta = L.comp.delta != nullptr ? L.comp.delta[idx] : 0.f;
   } else {
     const int64_t hq = hk * p.group + c.gh;
     const int64_t idx = (b * p.query_heads + hq) * p.q_length + ic;
     const float lse = p.lse_in != nullptr ? p.lse_in[idx] : -INFINITY;
-    st.nlse2 = isnan(lse) ? lse : (isfinite(lse) ? -lse * pt::kLog2e : -INFINITY);
+    st.nlse2 = isnan(lse) ? lse : (isfinite(lse) ? lse : INFINITY);
     st.delta = p.delta != nullptr ? p.delta[idx] : 0.f;
   }
   return st;
@@ -165,22 +165,41 @@ __device__ __forceinline__ RoundBounds LoadRoundBounds(const KvPipeLaunch& L, in
   return bd;
 }
 
-// Stage P unmasked in-place on `pe[0..31]` (holds S on entry, P on exit); `nl2` holds -lse2.
+__device__ __forceinline__ float R128ProbCold(float score, float scale, float lse, float diff) {
+  if (isinf(lse)) return 0.f;
+  if (isnan(lse)) return lse;
+  if (score == -INFINITY) return 0.f;
+  if (isfinite(score)) {
+    const double diff_d =
+        static_cast<double>(score) * static_cast<double>(scale) - static_cast<double>(lse);
+    return kvpipe::KvExp2(static_cast<float>(diff_d * 1.44269504088896340736));
+  }
+  return kvpipe::KvExp2(diff * pt::kLog2e);
+}
+
+// Stage P unmasked in-place on `pe[0..31]` (holds S on entry, P on exit); `lse_nat` holds natural LSE.
 template <class E>
-__device__ __forceinline__ void PStageFullInPlace(float (&pe)[pt::kBlock], const float* nl2,
-                                                  float scale_log2, uint32_t* out_p) {
-  const float2 sc = make_float2(scale_log2, scale_log2);
+__device__ __forceinline__ void PStageFullInPlace(float (&pe)[pt::kBlock], const float* lse_nat,
+                                                  float scale, uint32_t* out_p) {
+  const float2 sc = make_float2(scale, scale);
+  const float2 l2e = make_float2(pt::kLog2e, pt::kLog2e);
 #pragma unroll
   for (int q = 0; q < pt::kBlock / 4; ++q) {
-    const float4 NL = *reinterpret_cast<const float4*>(nl2 + 4 * q);
-    const float2 x0 =
-        pt::FmaX2(make_float2(pe[4 * q + 0], pe[4 * q + 1]), sc, make_float2(NL.x, NL.y));
-    const float2 x1 =
-        pt::FmaX2(make_float2(pe[4 * q + 2], pe[4 * q + 3]), sc, make_float2(NL.z, NL.w));
-    pe[4 * q + 0] = isinf(NL.x) ? 0.f : kvpipe::KvExp2(x0.x);
-    pe[4 * q + 1] = isinf(NL.y) ? 0.f : kvpipe::KvExp2(x0.y);
-    pe[4 * q + 2] = isinf(NL.z) ? 0.f : kvpipe::KvExp2(x1.x);
-    pe[4 * q + 3] = isinf(NL.w) ? 0.f : kvpipe::KvExp2(x1.y);
+    const float4 L = *reinterpret_cast<const float4*>(lse_nat + 4 * q);
+    const float2 s0 = make_float2(pe[4 * q + 0], pe[4 * q + 1]);
+    const float2 s1 = make_float2(pe[4 * q + 2], pe[4 * q + 3]);
+    const float2 d0 = pt::SubX2(pt::MulX2(s0, sc), make_float2(L.x, L.y));
+    const float2 d1 = pt::SubX2(pt::MulX2(s1, sc), make_float2(L.z, L.w));
+    const float2 x0 = pt::MulX2(d0, l2e);
+    const float2 x1 = pt::MulX2(d1, l2e);
+    pe[4 * q + 0] = __builtin_expect(isfinite(d0.x), 1) ? kvpipe::KvExp2(x0.x)
+                                                        : R128ProbCold(s0.x, scale, L.x, d0.x);
+    pe[4 * q + 1] = __builtin_expect(isfinite(d0.y), 1) ? kvpipe::KvExp2(x0.y)
+                                                        : R128ProbCold(s0.y, scale, L.y, d0.y);
+    pe[4 * q + 2] = __builtin_expect(isfinite(d1.x), 1) ? kvpipe::KvExp2(x1.x)
+                                                        : R128ProbCold(s1.x, scale, L.z, d1.x);
+    pe[4 * q + 3] = __builtin_expect(isfinite(d1.y), 1) ? kvpipe::KvExp2(x1.y)
+                                                        : R128ProbCold(s1.y, scale, L.w, d1.y);
     out_p[2 * q] = kvpipe::PackPair<E>(pe[4 * q + 0], pe[4 * q + 1]);
     out_p[2 * q + 1] = kvpipe::PackPair<E>(pe[4 * q + 2], pe[4 * q + 3]);
   }
@@ -188,21 +207,40 @@ __device__ __forceinline__ void PStageFullInPlace(float (&pe)[pt::kBlock], const
 
 // Stage P masked in-place on `pe[0..31]` using precomputed 32-bit visibility mask `vm`.
 template <class E>
-__device__ __forceinline__ void PStageVmInPlace(float (&pe)[pt::kBlock], const float* nl2,
-                                                uint32_t vm, float scale_log2, uint32_t* out_p) {
-  const float2 sc = make_float2(scale_log2, scale_log2);
+__device__ __forceinline__ void PStageVmInPlace(float (&pe)[pt::kBlock], const float* lse_nat,
+                                                uint32_t vm, float scale, uint32_t* out_p) {
+  const float2 sc = make_float2(scale, scale);
+  const float2 l2e = make_float2(pt::kLog2e, pt::kLog2e);
 #pragma unroll
   for (int q = 0; q < pt::kBlock / 4; ++q) {
-    const float4 NL = *reinterpret_cast<const float4*>(nl2 + 4 * q);
+    const float4 L = *reinterpret_cast<const float4*>(lse_nat + 4 * q);
     const int base = 4 * q;
-    const float2 x0 =
-        pt::FmaX2(make_float2(pe[base + 0], pe[base + 1]), sc, make_float2(NL.x, NL.y));
-    const float2 x1 =
-        pt::FmaX2(make_float2(pe[base + 2], pe[base + 3]), sc, make_float2(NL.z, NL.w));
-    pe[base + 0] = (((vm >> (base + 0)) & 1u) && !isinf(NL.x)) ? kvpipe::KvExp2(x0.x) : 0.f;
-    pe[base + 1] = (((vm >> (base + 1)) & 1u) && !isinf(NL.y)) ? kvpipe::KvExp2(x0.y) : 0.f;
-    pe[base + 2] = (((vm >> (base + 2)) & 1u) && !isinf(NL.z)) ? kvpipe::KvExp2(x1.x) : 0.f;
-    pe[base + 3] = (((vm >> (base + 3)) & 1u) && !isinf(NL.w)) ? kvpipe::KvExp2(x1.y) : 0.f;
+    const float2 s0 = make_float2(pe[base + 0], pe[base + 1]);
+    const float2 s1 = make_float2(pe[base + 2], pe[base + 3]);
+    const float2 d0 = pt::SubX2(pt::MulX2(s0, sc), make_float2(L.x, L.y));
+    const float2 d1 = pt::SubX2(pt::MulX2(s1, sc), make_float2(L.z, L.w));
+    const float2 x0 = pt::MulX2(d0, l2e);
+    const float2 x1 = pt::MulX2(d1, l2e);
+    pe[base + 0] = ((vm >> (base + 0)) & 1u)
+                       ? (__builtin_expect(isfinite(d0.x), 1)
+                              ? kvpipe::KvExp2(x0.x)
+                              : R128ProbCold(s0.x, scale, L.x, d0.x))
+                       : 0.f;
+    pe[base + 1] = ((vm >> (base + 1)) & 1u)
+                       ? (__builtin_expect(isfinite(d0.y), 1)
+                              ? kvpipe::KvExp2(x0.y)
+                              : R128ProbCold(s0.y, scale, L.y, d0.y))
+                       : 0.f;
+    pe[base + 2] = ((vm >> (base + 2)) & 1u)
+                       ? (__builtin_expect(isfinite(d1.x), 1)
+                              ? kvpipe::KvExp2(x1.x)
+                              : R128ProbCold(s1.x, scale, L.z, d1.x))
+                       : 0.f;
+    pe[base + 3] = ((vm >> (base + 3)) & 1u)
+                       ? (__builtin_expect(isfinite(d1.y), 1)
+                              ? kvpipe::KvExp2(x1.y)
+                              : R128ProbCold(s1.y, scale, L.w, d1.y))
+                       : 0.f;
     out_p[2 * q] = kvpipe::PackPair<E>(pe[base + 0], pe[base + 1]);
     out_p[2 * q + 1] = kvpipe::PackPair<E>(pe[base + 2], pe[base + 3]);
   }
@@ -610,9 +648,9 @@ __global__ void __launch_bounds__(kThreads, 1) BackwardKvR128Kernel(
             reinterpret_cast<const float*>(tb + ColumnTable::kL2) + obase + 32 * blk;
         uint32_t pv[pt::kBlock / 2];
         if (full || __all_sync(0xffffffffu, vm[blk] == 0xffffffffu)) {
-          PStageFullInPlace<E>(pe[blk], nl2, p.scale_log2, pv);
+          PStageFullInPlace<E>(pe[blk], nl2, p.scale, pv);
         } else {
-          PStageVmInPlace<E>(pe[blk], nl2, vm[blk], p.scale_log2, pv);
+          PStageVmInPlace<E>(pe[blk], nl2, vm[blk], p.scale, pv);
         }
         dkpipe::TmemStore16(lane_base | scol, pv);
       }

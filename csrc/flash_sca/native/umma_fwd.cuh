@@ -291,10 +291,23 @@ __device__ __forceinline__ bool WarpScanSanitizeV(unsigned char* sv_stage, int l
   return any_sanitized;
 }
 
-// Compute (a - b) * scale_log2 without FP32 subtraction overflow on finite scores
-// and without (-Inf) * 0 = NaN on tiny scales.
+template <class E>
+__device__ __forceinline__ float UmmaElemMaxFinite();
+template <>
+__device__ __forceinline__ float UmmaElemMaxFinite<__half>() {
+  return 65504.f;
+}
+template <>
+__device__ __forceinline__ float UmmaElemMaxFinite<__nv_bfloat16>() {
+  return __int_as_float(0x7f7f0000);
+}
+
+// Compute (a - b) * scale_log2 without FP32 subtraction overflow on finite scores,
+// without 0 * +Inf = NaN when scale_log2 overflows for finite scale, and without
+// (-Inf) * 0 = NaN on tiny scales.
 __device__ __forceinline__ float UmmaScaledDiff(float a, float b, float scale_log2) {
   if (a == -INFINITY) return -INFINITY;
+  if (a == b && isfinite(a)) return 0.f;
   const float diff = a - b;
   if (__builtin_expect(isfinite(diff), 1)) {
     return diff * scale_log2;
@@ -348,16 +361,19 @@ __device__ __forceinline__ const Elem* OrigKRowPtr(const Params& p, int64_t b, i
          kvh * op.head_stride;
 }
 
-// Cold FP64 recovery for finite PV accumulator overflow (surviving either zero
-// or positive rescale corrections) on normalized epilogue elements o[0..kN-1].
+// Cold FP64 recovery for finite PV accumulator overflow or store-range overflow
+// (surviving either zero or positive rescale corrections) on normalized epilogue
+// elements o[0..kN-1]. Computes FP32 dot products to match forward MMA's -Inf
+// overflow semantics, then accumulates softmax weights and V in FP64.
 template <class E, int kN>
 __device__ __forceinline__ void UmmaFixOverflowedO(
     float (&o)[kN], const Params& p, int64_t b, int64_t hq, int64_t kvh, int64_t row,
     int col_base, int lo, int hi, bool seg, int64_t q_seg, const int64_t* kseg_b) {
+  const float max_e = UmmaElemMaxFinite<E>();
   uint64_t nf_o = 0ull;
 #pragma unroll
   for (int x = 0; x < kN; ++x) {
-    if (col_base + x < p.value_dim && !isfinite(o[x])) nf_o |= 1ull << x;
+    if (col_base + x < p.value_dim && (!isfinite(o[x]) || fabsf(o[x]) > max_e)) nf_o |= 1ull << x;
   }
   if (__builtin_expect(nf_o == 0ull, 1)) return;
   const uint64_t nf_v =
@@ -381,12 +397,12 @@ __device__ __forceinline__ void UmmaFixOverflowedO(
       const E* const krow = OrigKRowPtr<E>(p, b, kvh, k);
       const E* const vrow = OrigVRowPtr<E>(p, b, kvh, k);
       if (krow == nullptr || vrow == nullptr) continue;
-      double dot_d = 0.0;
+      float dot = 0.f;
       for (int d = 0; d < p.qk_dim; ++d) {
-        dot_d += static_cast<double>(ElemToFloat<E>(qrow[d])) *
-                 static_cast<double>(ElemToFloat<E>(krow[d]));
+        dot = fmaf(ElemToFloat<E>(qrow[d]), ElemToFloat<E>(krow[d]), dot);
       }
-      if (dot_d == -INFINITY) continue;
+      if (dot == -INFINITY) continue;
+      const double dot_d = static_cast<double>(dot);
       if (!has_m || ((scale_d >= 0.0) ? (dot_d > m_d) : (dot_d < m_d))) {
         if (has_m) {
           const double corr = exp((m_d - dot_d) * scale_d);
@@ -396,7 +412,7 @@ __device__ __forceinline__ void UmmaFixOverflowedO(
         m_d = dot_d;
         has_m = true;
       }
-      const double p_d = exp((dot_d - m_d) * scale_d);
+      const double p_d = (dot_d == m_d) ? 1.0 : exp((dot_d - m_d) * scale_d);
       num += p_d * static_cast<double>(ElemToFloat<E>(vrow[col]));
       den += p_d;
     }
@@ -809,10 +825,11 @@ __global__ void __launch_bounds__(kThreads) ForwardKernel(
       for (int c = 0; c < kBN; c += 2) {
         float e0 = 0.f, e1 = 0.f;
         if (live && s[c] != -INFINITY) {
-          e0 = sub ? exp2f(UmmaScaledDiff(s[c], m2, sl2)) : exp2f(s[c] * sl2 - m2);
+          e0 = sub ? exp2f(UmmaScaledDiff(s[c], m2, sl2)) : exp2f(__fmul_rn(s[c], sl2) - m2);
         }
         if (live && s[c + 1] != -INFINITY) {
-          e1 = sub ? exp2f(UmmaScaledDiff(s[c + 1], m2, sl2)) : exp2f(s[c + 1] * sl2 - m2);
+          e1 = sub ? exp2f(UmmaScaledDiff(s[c + 1], m2, sl2))
+                   : exp2f(__fmul_rn(s[c + 1], sl2) - m2);
         }
         tsum += e0 + e1;
         pv[c >> 1] = ElemTraits<Elem>::Pack2(e0, e1);

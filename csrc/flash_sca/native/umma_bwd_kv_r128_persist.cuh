@@ -528,9 +528,9 @@ __global__ void __launch_bounds__(kThreads, 1) BackwardKvR128PersistKernel(
               reinterpret_cast<const float*>(tb + ColumnTable::kL2) + obase + 32 * blk;
           uint32_t pv[pt::kBlock / 2];
           if (full || __all_sync(0xffffffffu, vm[blk] == 0xffffffffu)) {
-            PStageFullInPlace<E>(pe[blk], nl2, p.scale_log2, pv);
+            PStageFullInPlace<E>(pe[blk], nl2, p.scale, pv);
           } else {
-            PStageVmInPlace<E>(pe[blk], nl2, vm[blk], p.scale_log2, pv);
+            PStageVmInPlace<E>(pe[blk], nl2, vm[blk], p.scale, pv);
           }
           dkpipe::TmemStore16(lane_base | scol, pv);
         }
