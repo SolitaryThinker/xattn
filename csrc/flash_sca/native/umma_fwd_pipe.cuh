@@ -1833,6 +1833,7 @@ __global__ void __launch_bounds__(32 * 6, 2)
       RingPos<Pl::kVS> v_pos;
       int k_step = 0;
       int v_step = 0;
+      int tiles_run = 0;
       unsigned int* const cnt_ptr = lp.maps.fwd_counter;
       // Measured and not kept (bbq_mean_fwd kernel, one job): taking the LJF list from both ends
       // (half the grid from the back, so an SM pairs a long tile with a short one) +1.5%; claiming
@@ -1845,6 +1846,7 @@ __global__ void __launch_bounds__(32 * 6, 2)
           Arrive(bar(Pl::kBarTile + slot));
           break;
         }
+        ++tiles_run;
         const PersistTileInfo ti = DecodePersistWork(lp, wid);
         if (ti.n <= 0 && tile_t > 0) {
           MbarWait(bar(Pl::kBarOStoreDone), static_cast<uint32_t>((tile_t - 1) & 1));
@@ -1911,6 +1913,20 @@ __global__ void __launch_bounds__(32 * 6, 2)
           }
           load_v(j);
         }
+      }
+      if (tiles_run > 0) {
+        MbarWait(bar(Pl::kBarQEmpty), static_cast<uint32_t>((tiles_run - 1) & 1));
+      }
+      const int k_rem = k_step < kKS ? k_step : kKS;
+      for (int rem = 0; rem < k_rem; ++rem) {
+        const int s_idx = k_step - k_rem + rem;
+        MbarWait(bar(Pl::kBarKEmpty + (s_idx % kKS)), static_cast<uint32_t>((s_idx / kKS) & 1));
+      }
+      const int v_rem = v_step < Pl::kVS ? v_step : Pl::kVS;
+      for (int rem = 0; rem < v_rem; ++rem) {
+        const int s_idx = v_step - v_rem + rem;
+        MbarWait(bar(Pl::kBarVEmpty + (s_idx % Pl::kVS)),
+                 static_cast<uint32_t>((s_idx / Pl::kVS) & 1));
       }
     }
     __syncwarp();

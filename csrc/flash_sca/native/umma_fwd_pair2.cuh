@@ -528,6 +528,7 @@ __global__ void __launch_bounds__(32 * 6, 2)
       RingPos<Pl::kVS> v_pos;
       int k_step = 0;
       int v_step = 0;
+      int tiles_run = 0;
       unsigned int* const cnt_ptr = lp.maps.fwd_counter;
       for (int tile_t = 0;; ++tile_t) {
         const int slot = tile_t & 3;
@@ -560,6 +561,7 @@ __global__ void __launch_bounds__(32 * 6, 2)
           ti = tile_ring[slot];
         }
         if (ti.valid == 0) break;
+        ++tiles_run;
         const int hq = ti.hq;
 
         if (ti.n <= 0 && tile_t > 0) {
@@ -628,6 +630,23 @@ __global__ void __launch_bounds__(32 * 6, 2)
           }
           load_v(j);
         }
+      }
+      // Producer tail: explicitly observe every remaining multicast tcgen05.commit arrival
+      // (QEmpty, KEmpty, VEmpty) on both CTAs before cluster teardown and TMEM deallocation.
+      if (tiles_run > 0) {
+        WaitC(bar(Pl::kBarQEmpty), static_cast<uint32_t>((tiles_run - 1) & 1));
+      }
+      const int k_rem = k_step < Pl::kKS ? k_step : Pl::kKS;
+      for (int rem = 0; rem < k_rem; ++rem) {
+        const int s_idx = k_step - k_rem + rem;
+        WaitC(bar(Pl::kBarKEmpty + (s_idx % Pl::kKS)),
+              static_cast<uint32_t>((s_idx / Pl::kKS) & 1));
+      }
+      const int v_rem = v_step < Pl::kVS ? v_step : Pl::kVS;
+      for (int rem = 0; rem < v_rem; ++rem) {
+        const int s_idx = v_step - v_rem + rem;
+        WaitC(bar(Pl::kBarVEmpty + (s_idx % Pl::kVS)),
+              static_cast<uint32_t>((s_idx / Pl::kVS) & 1));
       }
     }
     __syncwarp();
@@ -1144,10 +1163,9 @@ __global__ void __launch_bounds__(32 * 6, 2)
 
   // ------------------------------------------------------------------ exit
   TmemFenceBeforeSync();
-  // Every CTA waited for the last Pv commit; the leader issued the last KEmpty / VEmpty /
-  // QEmpty multicast commits before it. This relies on a thread's tcgen05.commit arrivals
-  // landing in issue order (CUTLASS covers the same with producer_tail); after this cluster
-  // barrier no MMA, commit or remote arrive of the pair targets either CTA.
+  // Producer tail waited for every remaining QEmpty / KEmpty / VEmpty multicast commit and
+  // softmax warps waited for the last Pv commit; after this cluster barrier no MMA, commit,
+  // or remote arrive of the pair targets either CTA.
   __syncthreads();
   ClusterSync();
   TmemFenceAfterSync();

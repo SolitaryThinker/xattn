@@ -392,7 +392,14 @@ __device__ __forceinline__ void K2CoreBody(
               MbarWait(bar(A::DQReady), ph);
               K2RestoreK32KBWarp(sk, p, batch, hk, kb, lane);
             }
-            if (!more) { MbarWait(bar(A::QFree0 + st), (r / 2) & 1u); break; }
+            if (!more) {
+              MbarWait(bar(A::OFree0), ph);
+              MbarWait(bar(A::DSFree), ph);
+              MbarWait(bar(A::QFree0 + st), (r / 2) & 1u);
+              if (r >= 1) MbarWait(bar(A::QFree0 + ((r - 1) & 1)), ((r - 1) / 2) & 1u);
+              MbarWait(bar(A::DQDrained), ph);
+              break;
+            }
             MbarWait(bar(A::DQDrained), ph);
             MbarWait(bar(A::LG0), (r + 1) & 1u); TmemFenceAfterSync(); __syncwarp();
             if (lane == 0) { issue_dp(0); MmaCommitRaw(bar(A::DPF)); }
@@ -410,7 +417,14 @@ __device__ __forceinline__ void K2CoreBody(
               }
               MmaCommitRaw(bar(A::QFree0 + st));
             }
-            if (!more) { MbarWait(bar(A::QFree0 + st), (r / 2) & 1u); break; }
+            if (!more) {
+              MbarWait(bar(A::OFree0 + st), (r / 2) & 1u);
+              if (r >= 1) MbarWait(bar(A::OFree0 + ((r - 1) & 1)), ((r - 1) / 2) & 1u);
+              MbarWait(bar(A::QFree0 + st), (r / 2) & 1u);
+              if (r >= 1) MbarWait(bar(A::QFree0 + ((r - 1) & 1)), ((r - 1) / 2) & 1u);
+              MbarWait(bar(A::DQDrained), ph);
+              break;
+            }
             MbarWait(bar(A::LQ0 + st1), sph1); TmemFenceAfterSync(); __syncwarp();
             if (lane == 0) { issue_s(st1); MmaCommitRaw(bar(A::SF)); }
             MbarWait(bar(A::DQDrained), ph);
@@ -434,7 +448,14 @@ __device__ __forceinline__ void K2CoreBody(
               }
               MmaCommitRaw(bar(A::QFree0 + st));
             }
-            if (!more) { MbarWait(bar(A::QFree0 + st), (r / 2) & 1u); break; }
+            if (!more) {
+              MbarWait(bar(A::OFree0 + st), (r / 2) & 1u);
+              if (r >= 1) MbarWait(bar(A::OFree0 + ((r - 1) & 1)), ((r - 1) / 2) & 1u);
+              MbarWait(bar(A::QFree0 + st), (r / 2) & 1u);
+              if (r >= 1) MbarWait(bar(A::QFree0 + ((r - 1) & 1)), ((r - 1) / 2) & 1u);
+              MbarWait(bar(A::DQDrained), ph);
+              break;
+            }
             MbarWait(bar(A::DQDrained), ph);
             MbarWait(bar(A::LG0 + st1), sph1); TmemFenceAfterSync(); __syncwarp();
             if (lane == 0) { issue_dp(st1); MmaCommitRaw(bar(A::DPF)); }

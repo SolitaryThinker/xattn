@@ -220,108 +220,35 @@ __global__ void __launch_bounds__(256) H36ScanKv(Params p, FusedCohortScratch s)
   }
 }
 
-// Compute per-KV-head max finite |V| and |K| strictly over global key range [klo, khi].
-// Interior whole 128-key tiles read O(1) precomputed h36_partials; at most two partial
-// boundary sub-ranges are scanned in parallel across 16-thread head subwarps (zero barriers
-// inside the head loop).
-__device__ __forceinline__ void H36ReduceKvInterval(
-    const Params& p, const FusedCohortScratch& s, int b, int klo, int khi, int t,
-    unsigned (&sm_kv)[2][256]) {
-  const int Hkv = p.kv_heads;
-  const int kt_lo = klo >> 7;
-  const int kt_hi = khi >> 7;
-  const int full_lo = ((klo & 127) == 0) ? kt_lo : (kt_lo + 1);
-  const int full_hi = ((khi & 127) == 127) ? kt_hi : (kt_hi - 1);
-
-  if (t < Hkv) {
-    unsigned mv = 0u, mk = 0u;
-    if (full_lo <= full_hi) {
-      const int64_t kv_base = (int64_t(b) * Hkv + t) * s.nkt * 2;
-      for (int kt = full_lo; kt <= full_hi; ++kt) {
-        mv = max(mv, s.h36_partials[kv_base + int64_t(kt) * 2 + 0] & 0xffff0000u);
-        mk = max(mk, s.h36_partials[kv_base + int64_t(kt) * 2 + 1] & 0xffff0000u);
-      }
-    }
-    sm_kv[0][t] = mv;
-    sm_kv[1][t] = mk;
-  }
-
-  const bool need_same = (kt_lo == kt_hi) && (full_lo > full_hi);
-  const bool need_left = (kt_lo < kt_hi) && ((klo & 127) != 0);
-  const bool need_right = (kt_lo < kt_hi) && ((khi & 127) != 127);
-
-  if (need_same || need_left || need_right) {
-    __syncthreads();
-    const int dh = t >> 4;
-    const int col_u4 = t & 15;
-    auto scan_partial = [&](int sub_lo, int sub_hi) {
-      if (sub_lo > sub_hi) return;
-      for (int h0 = 0; h0 < Hkv; h0 += 16) {
-        const int hk = h0 + dh;
-        unsigned mv = 0u, mk = 0u;
-        if (hk < Hkv) {
-          for (int r = sub_lo; r <= sub_hi; ++r) {
-            const bool is_prev = (p.prev_length > 0 && r < p.prev_length);
-            const Operand& op_v = is_prev ? p.prev_v : p.v;
-            const Operand& op_k = is_prev ? p.prev_k : p.k;
-            const int64_t lr = is_prev ? r : (r - p.prev_length);
-            const auto* sv = static_cast<const unsigned short*>(op_v.ptr);
-            const auto* sk = static_cast<const unsigned short*>(op_k.ptr);
-            const int64_t ov = int64_t(b) * op_v.batch_stride + lr * op_v.row_stride +
-                               int64_t(hk) * op_v.head_stride + col_u4 * 8;
-            const int64_t ok = int64_t(b) * op_k.batch_stride + lr * op_k.row_stride +
-                               int64_t(hk) * op_k.head_stride + col_u4 * 8;
-            if (((reinterpret_cast<uintptr_t>(sv + ov) & 15u) == 0) &&
-                ((reinterpret_cast<uintptr_t>(sk + ok) & 15u) == 0)) {
-              mv = max(mv, H36AbsBf16U4(__ldg(reinterpret_cast<const uint4*>(sv + ov))));
-              mk = max(mk, H36AbsBf16U4(__ldg(reinterpret_cast<const uint4*>(sk + ok))));
-            } else {
-#pragma unroll
-              for (int e = 0; e < 8; ++e) {
-                mv = max(mv, H36FiniteAbsBf16(sv[ov + e]));
-                mk = max(mk, H36FiniteAbsBf16(sk[ok + e]));
-              }
-            }
-          }
-        }
-        mv = H36Sub16Max(mv);
-        mk = H36Sub16Max(mk);
-        if (col_u4 == 0 && hk < Hkv) {
-          sm_kv[0][hk] = max(sm_kv[0][hk], mv << 16);
-          sm_kv[1][hk] = max(sm_kv[1][hk], mk << 16);
-        }
-      }
-    };
-    if (need_same) {
-      scan_partial(klo, khi);
-    } else {
-      if (need_left) scan_partial(klo, kt_lo * 128 + 127);
-      if (need_right) scan_partial(kt_hi * 128, khi);
-    }
-  }
-  __syncthreads();
-}
-
 __global__ void __launch_bounds__(256) H36ScanTileAndChoose(Params p, FusedCohortScratch s) {
   const int qt = blockIdx.x;
   const int b = blockIdx.y;
   const int t = threadIdx.x;
   const int Hq = p.query_heads;
+  const int Hkv = p.kv_heads;
   const int64_t r0 = int64_t(qt) * 128;
 
+  // Exact per-row [row_lo[r], row_hi[r]] KV magnitude bounds so neither future causal keys,
+  // out-of-window past keys, prior-segment keys, nor another row's dO/delta can alter row r's
+  // FP16-dQ shift. Interior aligned 128-key tiles read O(1) precomputed h36_partials; unique
+  // partial boundary tiles are scanned once per tile into SMEM and reduced via prefix/suffix/subrange.
   __shared__ uint8_t live[128];
   __shared__ int row_lo_s[128], row_hi_s[128];
-  __shared__ int seg_min_lo[128], seg_max_hi[128];
-  __shared__ uint8_t seg_first_r[128], seg_last_r[128];
-  __shared__ uint8_t row_seg[128];
-  __shared__ int sm_nseg;
-  __shared__ unsigned sm_all_live;
-  __shared__ unsigned sm_kv[2][256];
-  __shared__ unsigned sm_do_nf[256];
+  __shared__ int16_t row_full_id[128], row_l_pid[128], row_r_pid[128];
+  __shared__ int u_flo[128], u_fhi[128];
+  __shared__ int u_pkt[256];
+  __shared__ uint8_t u_pkt_min[256], u_pkt_max[256];
+  __shared__ int sm_nfull, sm_npkt;
+  __shared__ unsigned sm_any_live, sm_all_live;
+  __shared__ uint16_t row_kv_v[16][128], row_kv_k[16][128];
+  __shared__ uint16_t pkt_v[16][128], pkt_k[16][128];
+  __shared__ uint16_t scan_v[16][128], scan_k[16][128];
   __shared__ int8_t sm_sh[16][128];
 
-  if (t == 0) sm_all_live = 1u;
-  if (t < Hq) sm_do_nf[t] = 0u;
+  if (t == 0) {
+    sm_any_live = 0u;
+    sm_all_live = 1u;
+  }
   __syncthreads();
 
   if (t < 128) {
@@ -337,65 +264,242 @@ __global__ void __launch_bounds__(256) H36ScanTileAndChoose(Params p, FusedCohor
     row_lo_s[t] = lo;
     row_hi_s[t] = hi;
     live[t] = ok;
-    if (!ok) atomicAnd(&sm_all_live, 0u);
+    if (ok) atomicOr(&sm_any_live, 1u);
+    else atomicAnd(&sm_all_live, 0u);
   }
   __syncthreads();
 
-  if (t == 0) {
-    int nseg = 0;
-    for (int r = 0; r < 128; ++r) {
-      if (!live[r]) {
-        row_seg[r] = 255;
-        continue;
-      }
-      const int lo = row_lo_s[r];
-      const int hi = row_hi_s[r];
-      if (nseg == 0 || lo > seg_max_hi[nseg - 1] || hi < seg_min_lo[nseg - 1]) {
-        seg_min_lo[nseg] = lo;
-        seg_max_hi[nseg] = hi;
-        seg_first_r[nseg] = static_cast<uint8_t>(r);
-        seg_last_r[nseg] = static_cast<uint8_t>(r);
-        row_seg[r] = static_cast<uint8_t>(nseg);
-        ++nseg;
-      } else {
-        seg_min_lo[nseg - 1] = min(seg_min_lo[nseg - 1], lo);
-        seg_max_hi[nseg - 1] = max(seg_max_hi[nseg - 1], hi);
-        seg_last_r[nseg - 1] = static_cast<uint8_t>(r);
-        row_seg[r] = static_cast<uint8_t>(nseg - 1);
-      }
-    }
-    sm_nseg = nseg;
-  }
-  __syncthreads();
-
-  const int nseg = sm_nseg;
   const int64_t tile_hq_base = (int64_t(b) * s.nqt + qt) * Hq;
-  if (nseg == 0) {
+  if (sm_any_live == 0u) {
     for (int hq = t; hq < Hq; hq += 256) s.h36_do_nf[tile_hq_base + hq] = 0;
     uint32_t* shift_u32 = reinterpret_cast<uint32_t*>(s.h36_shifts + tile_hq_base * 128);
     for (int i = t; i < Hq * 32; i += 256) shift_u32[i] = 0u;
     return;
   }
 
+  if (t == 0) {
+    int nfull = 0;
+    int npkt = 0;
+    auto add_pkt = [&](int kt, int a, int b_off) -> int16_t {
+      for (int i = npkt - 1; i >= 0; --i) {
+        if (u_pkt[i] == kt) {
+          if (a < u_pkt_min[i]) u_pkt_min[i] = static_cast<uint8_t>(a);
+          if (b_off > u_pkt_max[i]) u_pkt_max[i] = static_cast<uint8_t>(b_off);
+          return static_cast<int16_t>(i);
+        }
+      }
+      const int id = npkt++;
+      u_pkt[id] = kt;
+      u_pkt_min[id] = static_cast<uint8_t>(a);
+      u_pkt_max[id] = static_cast<uint8_t>(b_off);
+      return static_cast<int16_t>(id);
+    };
+    for (int r = 0; r < 128; ++r) {
+      row_full_id[r] = -1;
+      row_l_pid[r] = -1;
+      row_r_pid[r] = -1;
+      if (!live[r]) continue;
+      const int lo = row_lo_s[r];
+      const int hi = row_hi_s[r];
+      const int kt_lo = lo >> 7;
+      const int kt_hi = hi >> 7;
+      const int flo = ((lo & 127) == 0) ? kt_lo : (kt_lo + 1);
+      const int fhi = ((hi & 127) == 127) ? kt_hi : (kt_hi - 1);
+      if (flo <= fhi) {
+        int fid = -1;
+        for (int i = nfull - 1; i >= 0; --i) {
+          if (u_flo[i] == flo && u_fhi[i] == fhi) {
+            fid = i;
+            break;
+          }
+        }
+        if (fid < 0) {
+          fid = nfull++;
+          u_flo[fid] = flo;
+          u_fhi[fid] = fhi;
+        }
+        row_full_id[r] = static_cast<int16_t>(fid);
+      }
+      if (kt_lo == kt_hi) {
+        if (flo > fhi) {
+          row_l_pid[r] = add_pkt(kt_lo, lo & 127, hi & 127);
+        }
+      } else {
+        if ((lo & 127) != 0) row_l_pid[r] = add_pkt(kt_lo, lo & 127, 127);
+        if ((hi & 127) != 127) row_r_pid[r] = add_pkt(kt_hi, 0, hi & 127);
+      }
+    }
+    sm_nfull = nfull;
+    sm_npkt = npkt;
+  }
+  __syncthreads();
+
+  const int nfull = sm_nfull;
+  const int npkt = sm_npkt;
   const bool dy_aligned = (reinterpret_cast<uintptr_t>(p.dy) & 15u) == 0;
   const auto* __restrict__ dy_vec = static_cast<const uint4*>(p.dy);
   const auto* dy_sc = static_cast<const unsigned short*>(p.dy);
   const int col_u4 = t & 15;
   const int dh = t >> 4;
   const int64_t row_stride_u4 = int64_t(Hq) * 16;
+  const bool fast_all_live = dy_aligned && (sm_all_live != 0u) && (r0 + 128 <= p.q_length);
 
-  if (nseg == 1) {
-    // Fast single-segment path with exact per-row dO and delta shifts so a large dO/delta on one
-    // row can never cause another row's unit gradient to underflow in FP16.
-    H36ReduceKvInterval(p, s, b, seg_min_lo[0], seg_max_hi[0], t, sm_kv);
-    const bool fast_all_live = dy_aligned && (sm_all_live != 0u) && (r0 + 128 <= p.q_length);
-    for (int h0 = 0; h0 < Hq; h0 += 16) {
+  for (int hk0 = 0; hk0 < Hkv; hk0 += 16) {
+    const int count_hk = min(16, Hkv - hk0);
+    const int hk = hk0 + dh;
+    const bool valid_hk = hk < Hkv;
+
+    // 1. Reduce each unique interior full-tile interval [u_flo, u_fhi] in parallel across 16 lanes.
+    if (nfull > 0) {
+      const int64_t kv_base = valid_hk ? ((int64_t(b) * Hkv + hk) * s.nkt * 2) : 0;
+      for (int fid = 0; fid < nfull; ++fid) {
+        unsigned mv = 0u, mk = 0u;
+        if (valid_hk) {
+          const int flo = u_flo[fid];
+          const int fhi = u_fhi[fid];
+          for (int kt = flo + col_u4; kt <= fhi; kt += 16) {
+            mv = max(mv, s.h36_partials[kv_base + int64_t(kt) * 2 + 0] >> 16);
+            mk = max(mk, s.h36_partials[kv_base + int64_t(kt) * 2 + 1] >> 16);
+          }
+        }
+        mv = H36Sub16Max(mv);
+        mk = H36Sub16Max(mk);
+        if (col_u4 == 0 && valid_hk) {
+          scan_v[dh][fid] = static_cast<uint16_t>(mv);
+          scan_k[dh][fid] = static_cast<uint16_t>(mk);
+        }
+      }
+      __syncthreads();
+    }
+    for (int idx = t; idx < count_hk * 128; idx += 256) {
+      const int d = idx >> 7;
+      const int r = idx & 127;
+      const int fid = static_cast<int>(row_full_id[r]);
+      row_kv_v[d][r] = (fid >= 0) ? scan_v[d][fid] : uint16_t(0);
+      row_kv_k[d][r] = (fid >= 0) ? scan_k[d][fid] : uint16_t(0);
+    }
+    __syncthreads();
+
+    // 2. Scan each unique partial 128-key boundary tile once and fold exact per-row ranges.
+    for (int pid = 0; pid < npkt; ++pid) {
+      const int p_kt = u_pkt[pid];
+      const int p_min = static_cast<int>(u_pkt_min[pid]);
+      const int p_max = static_cast<int>(u_pkt_max[pid]);
+      const int64_t kb = int64_t(p_kt) * 128;
+      const bool is_prev = (p.prev_length > 0 && kb < p.prev_length);
+      const Operand& op_v = is_prev ? p.prev_v : p.v;
+      const Operand& op_k = is_prev ? p.prev_k : p.k;
+      const int64_t local_row0 = is_prev ? kb : (kb - p.prev_length);
+      const auto* sv = static_cast<const unsigned short*>(op_v.ptr);
+      const auto* sk = static_cast<const unsigned short*>(op_k.ptr);
+      const int64_t b_off_v = valid_hk ? (int64_t(b) * op_v.batch_stride + int64_t(hk) * op_v.head_stride + col_u4 * 8) : 0;
+      const int64_t b_off_k = valid_hk ? (int64_t(b) * op_k.batch_stride + int64_t(hk) * op_k.head_stride + col_u4 * 8) : 0;
+      const bool aligned_kv =
+          ((reinterpret_cast<uintptr_t>(op_v.ptr) & 15u) == 0) &&
+          ((reinterpret_cast<uintptr_t>(op_k.ptr) & 15u) == 0) &&
+          ((op_v.batch_stride & 7) == 0) && ((op_v.row_stride & 7) == 0) && ((op_v.head_stride & 7) == 0) &&
+          ((op_k.batch_stride & 7) == 0) && ((op_k.row_stride & 7) == 0) && ((op_k.head_stride & 7) == 0);
+
+      for (int k_off = p_min; k_off <= p_max; ++k_off) {
+        unsigned mv = 0u, mk = 0u;
+        if (valid_hk) {
+          const int64_t lr = local_row0 + k_off;
+          const int64_t ov = b_off_v + lr * op_v.row_stride;
+          const int64_t ok = b_off_k + lr * op_k.row_stride;
+          if (aligned_kv) {
+            mv = H36AbsBf16U4(__ldg(reinterpret_cast<const uint4*>(sv + ov)));
+            mk = H36AbsBf16U4(__ldg(reinterpret_cast<const uint4*>(sk + ok)));
+          } else {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+              mv = max(mv, H36FiniteAbsBf16(sv[ov + e]));
+              mk = max(mk, H36FiniteAbsBf16(sk[ok + e]));
+            }
+          }
+        }
+        mv = H36Sub16Max(mv);
+        mk = H36Sub16Max(mk);
+        if (col_u4 == 0 && valid_hk) {
+          pkt_v[dh][k_off] = static_cast<uint16_t>(mv);
+          pkt_k[dh][k_off] = static_cast<uint16_t>(mk);
+        }
+      }
+      __syncthreads();
+
+      if (p_min == 0) {
+        if (t < count_hk) {
+          unsigned rv = 0u, rk = 0u;
+          for (int k = 0; k <= p_max; ++k) {
+            rv = max(rv, static_cast<unsigned>(pkt_v[t][k]));
+            rk = max(rk, static_cast<unsigned>(pkt_k[t][k]));
+            scan_v[t][k] = static_cast<uint16_t>(rv);
+            scan_k[t][k] = static_cast<uint16_t>(rk);
+          }
+        }
+        __syncthreads();
+        for (int idx = t; idx < count_hk * 128; idx += 256) {
+          const int d = idx >> 7;
+          const int r = idx & 127;
+          if (row_r_pid[r] == pid) {
+            const int hi_off = row_hi_s[r] & 127;
+            row_kv_v[d][r] = max(row_kv_v[d][r], scan_v[d][hi_off]);
+            row_kv_k[d][r] = max(row_kv_k[d][r], scan_k[d][hi_off]);
+          }
+          if (row_l_pid[r] == pid && (row_lo_s[r] & 127) == 0) {
+            const int hi_off = row_hi_s[r] & 127;
+            row_kv_v[d][r] = max(row_kv_v[d][r], scan_v[d][hi_off]);
+            row_kv_k[d][r] = max(row_kv_k[d][r], scan_k[d][hi_off]);
+          }
+        }
+        __syncthreads();
+      }
+
+      if (p_max == 127) {
+        if (t < count_hk) {
+          unsigned rv = 0u, rk = 0u;
+          for (int k = 127; k >= p_min; --k) {
+            rv = max(rv, static_cast<unsigned>(pkt_v[t][k]));
+            rk = max(rk, static_cast<unsigned>(pkt_k[t][k]));
+            scan_v[t][k] = static_cast<uint16_t>(rv);
+            scan_k[t][k] = static_cast<uint16_t>(rk);
+          }
+        }
+        __syncthreads();
+      }
+
+      for (int idx = t; idx < count_hk * 128; idx += 256) {
+        const int d = idx >> 7;
+        const int r = idx & 127;
+        if (row_l_pid[r] == pid && (row_lo_s[r] & 127) != 0) {
+          const int a = row_lo_s[r] & 127;
+          const int b_off = ((row_lo_s[r] >> 7) == (row_hi_s[r] >> 7)) ? (row_hi_s[r] & 127) : 127;
+          if (b_off == 127) {
+            row_kv_v[d][r] = max(row_kv_v[d][r], scan_v[d][a]);
+            row_kv_k[d][r] = max(row_kv_k[d][r], scan_k[d][a]);
+          } else {
+            unsigned rv = static_cast<unsigned>(row_kv_v[d][r]);
+            unsigned rk = static_cast<unsigned>(row_kv_k[d][r]);
+            for (int k = a; k <= b_off; ++k) {
+              rv = max(rv, static_cast<unsigned>(pkt_v[d][k]));
+              rk = max(rk, static_cast<unsigned>(pkt_k[d][k]));
+            }
+            row_kv_v[d][r] = static_cast<uint16_t>(rv);
+            row_kv_k[d][r] = static_cast<uint16_t>(rk);
+          }
+        }
+      }
+      __syncthreads();
+    }
+
+    // 3. Scan dO and delta per query head belonging to [hk0, hk0 + count_hk) and emit exact per-row shifts.
+    const int G = static_cast<int>(p.group);
+    const int hq_start = hk0 * G;
+    const int hq_end = min(Hq, (hk0 + count_hk) * G);
+    for (int h0 = hq_start; h0 < hq_end; h0 += 16) {
       const int hq = h0 + dh;
-      const int count_h = min(16, Hq - h0);
-      const bool valid_h = hq < Hq;
-      const int hk = valid_h ? (hq / p.group) : 0;
-      const unsigned kv_v = valid_h ? sm_kv[0][hk] : 0u;
-      const unsigned kv_k = valid_h ? sm_kv[1][hk] : 0u;
+      const int count_h = min(16, hq_end - h0);
+      const bool valid_h = hq < hq_end;
+      const int d_hk = valid_h ? (hq / G - hk0) : 0;
       const float* dl = valid_h ? (p.delta + (int64_t(b) * Hq + hq) * p.q_length + r0) : nullptr;
       unsigned nfdo = 0u;
       if (fast_all_live) {
@@ -413,10 +517,14 @@ __global__ void __launch_bounds__(256) H36ScanTileAndChoose(Params p, FusedCohor
           mag0 = H36Sub16Max(mag0);
           mag1 = H36Sub16Max(mag1);
           if (col_u4 == 0 && valid_h) {
+            const unsigned kv_v0 = static_cast<unsigned>(row_kv_v[d_hk][r]) << 16;
+            const unsigned kv_k0 = static_cast<unsigned>(row_kv_k[d_hk][r]) << 16;
+            const unsigned kv_v1 = static_cast<unsigned>(row_kv_v[d_hk][r + 1]) << 16;
+            const unsigned kv_k1 = static_cast<unsigned>(row_kv_k[d_hk][r + 1]) << 16;
             sm_sh[dh][r] = static_cast<int8_t>(
-                H36ComputeShift(kv_v, kv_k, mag0 << 16, H36FiniteAbsF32(dl[r])));
+                H36ComputeShift(kv_v0, kv_k0, mag0 << 16, H36FiniteAbsF32(dl[r])));
             sm_sh[dh][r + 1] = static_cast<int8_t>(
-                H36ComputeShift(kv_v, kv_k, mag1 << 16, H36FiniteAbsF32(dl[r + 1])));
+                H36ComputeShift(kv_v1, kv_k1, mag1 << 16, H36FiniteAbsF32(dl[r + 1])));
           }
         }
       } else {
@@ -438,6 +546,8 @@ __global__ void __launch_bounds__(256) H36ScanTileAndChoose(Params p, FusedCohor
           }
           mag = H36Sub16Max(mag);
           if (col_u4 == 0 && valid_h) {
+            const unsigned kv_v = static_cast<unsigned>(row_kv_v[d_hk][r]) << 16;
+            const unsigned kv_k = static_cast<unsigned>(row_kv_k[d_hk][r]) << 16;
             sm_sh[dh][r] = (live[r] != 0)
                 ? static_cast<int8_t>(H36ComputeShift(kv_v, kv_k, mag << 16, H36FiniteAbsF32(dl[r])))
                 : int8_t(0);
@@ -457,80 +567,7 @@ __global__ void __launch_bounds__(256) H36ScanTileAndChoose(Params p, FusedCohor
       }
       __syncthreads();
     }
-    return;
   }
-
-  // Multi-segment tile (BOS boundary straddles this 128-row query tile): compute independent
-  // per-row shifts using each local segment's exact KV bounds while visiting every row once.
-  {
-    uint32_t* shift_u32 = reinterpret_cast<uint32_t*>(s.h36_shifts + tile_hq_base * 128);
-    for (int i = t; i < Hq * 32; i += 256) shift_u32[i] = 0u;
-    if (sm_all_live == 0u) {
-      // Scan dead rows once for non-finite dO flags (dense MMA still reads those SMEM rows).
-      for (int h0 = 0; h0 < Hq; h0 += 16) {
-        const int hq = h0 + dh;
-        unsigned nfdo = 0u;
-        if (hq < Hq) {
-          for (int r = 0; r < 128; ++r) {
-            if (live[r] != 0 || (r0 + r) >= p.q_length) continue;
-            const int64_t idx = ((int64_t(b) * p.q_length + r0 + r) * Hq + hq) * 16 + col_u4;
-            if (dy_aligned) {
-              (void)H36AbsBf16U4WithNf(__ldg(dy_vec + idx), nfdo);
-            } else {
-#pragma unroll
-              for (int e = 0; e < 8; ++e) {
-                if ((dy_sc[idx * 8 + e] & 0x7f80u) == 0x7f80u) nfdo |= 1u;
-              }
-            }
-          }
-        }
-        nfdo = H36Sub16Or(nfdo);
-        if (col_u4 == 0 && hq < Hq && nfdo != 0u) sm_do_nf[hq] = 1u;
-      }
-    }
-  }
-  __syncthreads();
-
-  for (int seg_id = 0; seg_id < nseg; ++seg_id) {
-    H36ReduceKvInterval(p, s, b, seg_min_lo[seg_id], seg_max_hi[seg_id], t, sm_kv);
-    const int r_lo = seg_first_r[seg_id];
-    const int r_hi = seg_last_r[seg_id];
-    for (int h0 = 0; h0 < Hq; h0 += 16) {
-      const int hq = h0 + dh;
-      const bool valid_h = hq < Hq;
-      const int hk = valid_h ? (hq / p.group) : 0;
-      const unsigned kv_v = valid_h ? sm_kv[0][hk] : 0u;
-      const unsigned kv_k = valid_h ? sm_kv[1][hk] : 0u;
-      const float* dl = valid_h ? (p.delta + (int64_t(b) * Hq + hq) * p.q_length + r0) : nullptr;
-      unsigned nfdo = 0u;
-      for (int r = r_lo; r <= r_hi; ++r) {
-        if (row_seg[r] != seg_id) continue;
-        unsigned mag = 0u;
-        if (valid_h) {
-          const int64_t idx = ((int64_t(b) * p.q_length + r0 + r) * Hq + hq) * 16 + col_u4;
-          if (dy_aligned) {
-            mag = H36AbsBf16U4WithNf(__ldg(dy_vec + idx), nfdo);
-          } else {
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-              const unsigned raw = dy_sc[idx * 8 + e];
-              if ((raw & 0x7f80u) == 0x7f80u) nfdo |= 1u;
-              else mag = max(mag, raw & 0x7fffu);
-            }
-          }
-        }
-        mag = H36Sub16Max(mag);
-        if (col_u4 == 0 && valid_h) {
-          s.h36_shifts[(tile_hq_base + hq) * 128 + r] = static_cast<int8_t>(
-              H36ComputeShift(kv_v, kv_k, mag << 16, H36FiniteAbsF32(dl[r])));
-        }
-      }
-      nfdo = H36Sub16Or(nfdo);
-      if (col_u4 == 0 && valid_h && nfdo != 0u) sm_do_nf[hq] = 1u;
-    }
-    __syncthreads();
-  }
-  if (t < Hq) s.h36_do_nf[tile_hq_base + t] = (sm_do_nf[t] != 0u) ? 1 : 0;
 }
 
 __device__ __forceinline__ float H36ApplyScale(float x, float fwd_scale, float base_scale, int sh) {

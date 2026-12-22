@@ -421,6 +421,62 @@ def test_flash_sca_h36_extreme_scale_and_per_row_do_isolation():
     )
 
 
+def test_flash_sca_h36_causal_future_and_out_of_window_kv_isolation():
+    """H36 per-row shift must depend strictly on [row_lo[r], row_hi[r]]: neither future causal keys nor out-of-window past keys may alter dQ."""
+    _require_cuda()
+    device = torch.device("cuda")
+    hq, hkv, dim = 4, 2, 128
+
+    # 1. Single-segment causal tile (L=128): huge future K/V at key 127 must not alter query 1's unit dQ.
+    length = 128
+    for perturb_target in ("future_k", "future_v"):
+        q = torch.zeros((1, length, hq, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+        k = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+        v = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+        dy = torch.zeros((1, length, hq, dim), dtype=torch.bfloat16, device=device)
+        with torch.no_grad():
+            k[:, 0, :, 0] = 1.0
+            v[:, 0, :, 0] = 1.0
+            k[:, 1, :, 0] = -1.0
+            v[:, 1, :, 0] = -1.0
+            dy[:, 1, :, 0] = 1.0
+            if perturb_target == "future_k":
+                k[:, 127, :, 0] = 2.0**100
+            else:
+                v[:, 127, :, 0] = 2.0**100
+        out = xattn.flash_sca(q, k, v, chunk_size=128, scale=1.0, deterministic=True)
+        out.backward(dy)
+        torch.testing.assert_close(
+            q.grad[0, 1, :, 0].float(),
+            torch.ones(hq, device=device),
+            atol=1e-2,
+            rtol=1e-2,
+            msg=f"H36 {perturb_target} leaked into earlier query 1's dQ",
+        )
+
+    # 2. Sliding-window out-of-window past key isolation (L=256, chunk_size=64):
+    # Query row 193 (chunk 3, window [128, 193]) must not be shifted by huge K/V at key 0 (outside window).
+    length2 = 256
+    q2 = torch.zeros((1, length2, hq, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+    k2 = torch.zeros((1, length2, hkv, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+    v2 = torch.zeros((1, length2, hkv, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+    dy2 = torch.zeros((1, length2, hq, dim), dtype=torch.bfloat16, device=device)
+    with torch.no_grad():
+        k2[:, 0, :, 0] = 2.0**100
+        v2[:, 0, :, 0] = 2.0**100
+        k2[:, 192, :, 0] = 1.0
+        v2[:, 192, :, 0] = 1.0
+        k2[:, 193, :, 0] = -1.0
+        v2[:, 193, :, 0] = -1.0
+        dy2[:, 193, :, 0] = 1.0
+    out2 = xattn.flash_sca(q2, k2, v2, chunk_size=64, scale=1.0, deterministic=True)
+    out2.backward(dy2)
+    # Row 193 attends keys 128..193 (66 keys): k[192]=+1, v[192]=+1, k[193]=-1, v[193]=-1, rest 0.
+    # Uniform P = 1/66, dP[192]=+1, dP[193]=-1, rest 0 -> delta=0 -> dQ[193] = (1/66)*1 + (-1/66)*(-1) = 2/66.
+    expected = torch.full((hq,), 2.0 / 66.0, device=device)
+    torch.testing.assert_close(q2.grad[0, 193, :, 0].float(), expected, atol=2e-3, rtol=5e-2)
+
+
 def test_flash_sca_h36_128_single_row_segments():
     """H36 backward handles a 128-row tile with 128 one-row BOS segments accurately."""
     _require_cuda()
