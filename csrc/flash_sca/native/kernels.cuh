@@ -111,6 +111,33 @@ struct Traits<__nv_bfloat16> {
   }
 };
 
+template <typename E>
+__device__ __forceinline__ uint32_t NonFiniteMask2Generic(uint32_t w);
+template <>
+__device__ __forceinline__ uint32_t NonFiniteMask2Generic<__nv_bfloat16>(uint32_t w) {
+  return ((w & 0x7f807f80u) + 0x00800080u) & 0x80008000u;
+}
+template <>
+__device__ __forceinline__ uint32_t NonFiniteMask2Generic<__half>(uint32_t w) {
+  return ((w & 0x7c007c00u) + 0x04000400u) & 0x80008000u;
+}
+template <typename E>
+__device__ __forceinline__ uint32_t SanitizeNonFinite2Generic(uint32_t w) {
+  const uint32_t nf = NonFiniteMask2Generic<E>(w);
+  if (nf == 0u) return w;
+  if (nf & 0x00008000u) w &= 0xffff0000u;
+  if (nf & 0x80000000u) w &= 0x0000ffffu;
+  return w;
+}
+template <typename E>
+__device__ __forceinline__ uint4 SanitizeNonFiniteU4Generic(uint4 v) {
+  v.x = SanitizeNonFinite2Generic<E>(v.x);
+  v.y = SanitizeNonFinite2Generic<E>(v.y);
+  v.z = SanitizeNonFinite2Generic<E>(v.z);
+  v.w = SanitizeNonFinite2Generic<E>(v.w);
+  return v;
+}
+
 // ---------------------------------------------------------- shared tiles ---
 
 // Row-major tile of kWidth 16-bit elements per row (kWidth in {64,128,256}).
@@ -336,6 +363,7 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
   using T = Traits<E>;
   constexpr int kBM = Config::kBM, kBN = Config::kBN, kThreads = Config::kThreads;
   extern __shared__ __align__(128) unsigned char shared_raw[];
+  __shared__ unsigned long long sV_nf_mask;
   E* sQ = reinterpret_cast<E*>(shared_raw);
   E* sK = sQ + kBM * kD;
   E* sV = sK + 2 * kBN * kD;
@@ -407,12 +435,31 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
 
     for (int n = n_begin; n <= n_end; ++n) {
       const int stage = (n - n_begin) & 1;
+      const int j0 = n * kBN;
+      const bool full = !segments && j0 >= range.max_lo && j0 + kBN - 1 <= range.min_hi;
+      if (!full && threadIdx.x == 0) sV_nf_mask = 0ull;
       if (n < n_end) load_kv(n + 1, stage ^ 1);
       CopyAsyncCommit();
       CopyAsyncWait<1>();
       __syncthreads();
       const E* tK = sK + stage * kBN * kD;
-      const E* tV = sV + stage * kBN * kDv;
+      E* tV = sV + stage * kBN * kDv;
+      if (!full) {
+        constexpr int kVChunks = kDv / 8;
+        for (int index = threadIdx.x; index < kBN * kVChunks; index += kThreads) {
+          const int r = index / kVChunks;
+          const int ch = index % kVChunks;
+          uint4* const ptr = reinterpret_cast<uint4*>(tV + Swizzle<kDv>(r, ch));
+          const uint4 v = *ptr;
+          const uint32_t nf = NonFiniteMask2Generic<E>(v.x) | NonFiniteMask2Generic<E>(v.y) |
+                              NonFiniteMask2Generic<E>(v.z) | NonFiniteMask2Generic<E>(v.w);
+          if (nf != 0u) {
+            *ptr = SanitizeNonFiniteU4Generic<E>(v);
+            atomicOr(&sV_nf_mask, 1ull << r);
+          }
+        }
+        __syncthreads();
+      }
 
       // S = Q K^T for this warp's 16 rows and the 64 keys of the tile.
       float s[kBN / 8][4];
@@ -433,21 +480,34 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
       }
 
       // Visibility mask, only where some element of the tile can be outside.
-      const int j0 = n * kBN;
-      const bool full = !segments && j0 >= range.max_lo && j0 + kBN - 1 <= range.min_hi;
+      uint64_t vis_mask[2] = {0xffffffffffffffffull, 0xffffffffffffffffull};
       if (!full) {
+        uint64_t vm0 = 0ull, vm1 = 0ull;
 #pragma unroll
         for (int nb = 0; nb < kBN / 8; ++nb) {
 #pragma unroll
           for (int e = 0; e < 2; ++e) {
-            const int j = j0 + nb * 8 + 2 * t4 + e;
+            const int k_local = nb * 8 + 2 * t4 + e;
+            const int j = j0 + k_local;
             const int64_t key_seg = segments && j < p.total_length ? kseg[j] : 0;
-            if (!(j >= bound0.lo && j <= bound0.hi && (!segments || key_seg == seg0)))
+            if (j >= bound0.lo && j <= bound0.hi && (!segments || key_seg == seg0)) {
+              vm0 |= 1ull << k_local;
+            } else {
               s[nb][e] = -INFINITY;
-            if (!(j >= bound1.lo && j <= bound1.hi && (!segments || key_seg == seg1)))
+            }
+            if (j >= bound1.lo && j <= bound1.hi && (!segments || key_seg == seg1)) {
+              vm1 |= 1ull << k_local;
+            } else {
               s[nb][2 + e] = -INFINITY;
+            }
           }
         }
+        vm0 |= __shfl_xor_sync(0xffffffffu, vm0, 1);
+        vm0 |= __shfl_xor_sync(0xffffffffu, vm0, 2);
+        vm1 |= __shfl_xor_sync(0xffffffffu, vm1, 1);
+        vm1 |= __shfl_xor_sync(0xffffffffu, vm1, 2);
+        vis_mask[0] = vm0;
+        vis_mask[1] = vm1;
       }
 
       // Online softmax on raw scores.
@@ -475,10 +535,12 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
           }
         }
         row_sum[h] = row_sum[h] * correction + sum;
+        const bool clear = (correction == 0.f);
 #pragma unroll
         for (int i = 0; i < kDv / 8; ++i) {
-          acc[i][2 * h] *= correction;
-          acc[i][2 * h + 1] *= correction;
+          acc[i][2 * h] = (clear && !isnan(acc[i][2 * h])) ? 0.f : acc[i][2 * h] * correction;
+          acc[i][2 * h + 1] =
+              (clear && !isnan(acc[i][2 * h + 1])) ? 0.f : acc[i][2 * h + 1] * correction;
         }
       }
 
@@ -498,6 +560,53 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
                                                  nv * 2 + lane / 16)));
           T::Mma(acc[2 * nv], a, bf[0], bf[1]);
           T::Mma(acc[2 * nv + 1], a, bf[2], bf[3]);
+        }
+      }
+      if (!full) {
+        const uint64_t nfm = static_cast<uint64_t>(sV_nf_mask);
+        if (nfm != 0ull) {
+          uint64_t m = nfm;
+          while (m != 0ull) {
+            const int k = __ffsll(static_cast<long long>(m)) - 1;
+            m &= m - 1ull;
+            const int nb = k >> 3;
+            const int e = k & 1;
+            const int src_lane = g * 4 + ((k >> 1) & 3);
+            float s0_val = 0.f, s1_val = 0.f;
+#pragma unroll
+            for (int bi = 0; bi < kBN / 8; ++bi) {
+              if (bi == nb) {
+                s0_val = e ? s[bi][1] : s[bi][0];
+                s1_val = e ? s[bi][3] : s[bi][2];
+              }
+            }
+            const float p0 = __shfl_sync(0xffffffffu, s0_val, src_lane);
+            const float p1 = __shfl_sync(0xffffffffu, s1_val, src_lane);
+            const bool ok0 = ((vis_mask[0] >> k) & 1ull) != 0ull;
+            const bool ok1 = ((vis_mask[1] >> k) & 1ull) != 0ull;
+            if (ok0 || ok1) {
+              const E* const vrow = KeyRow<E>(p, p.prev_v, p.v, b, int64_t(j0) + k, hk);
+              if (vrow != nullptr) {
+                for (int i = 0; i < kDv / 8; ++i) {
+                  const int col = i * 8 + 2 * t4;
+                  if (col < p.value_dim) {
+                    const float v0 = T::Load(vrow, col);
+                    if (!isfinite(v0)) {
+                      if (ok0) acc[i][0] = fmaf(p0, v0, acc[i][0]);
+                      if (ok1) acc[i][2] = fmaf(p1, v0, acc[i][2]);
+                    }
+                  }
+                  if (col + 1 < p.value_dim) {
+                    const float v1 = T::Load(vrow, col + 1);
+                    if (!isfinite(v1)) {
+                      if (ok0) acc[i][1] = fmaf(p0, v1, acc[i][1]);
+                      if (ok1) acc[i][3] = fmaf(p1, v1, acc[i][3]);
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
       __syncthreads();

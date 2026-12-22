@@ -1989,16 +1989,34 @@ bool CanLaunchUmmaDqPipe(const UmmaLaunchParams& lp) {
 // the process (4 bytes each) and looked up by the pair, so nothing is ever reused and no bound on
 // concurrent calls has to be argued. Reset here rather than in the preprocessing launch: this file
 // launches nothing else, and the preprocessing kernel belongs to the metadata line.
+struct DqPipeCounterRing {
+  std::mutex mutex;
+  std::map<std::pair<int, cudaStream_t>, unsigned int*> slots;
+  ~DqPipeCounterRing() {
+    int saved_dev = -1;
+    const bool have_saved = (cudaGetDevice(&saved_dev) == cudaSuccess);
+    for (auto& kv : slots) {
+      if (kv.second != nullptr) {
+        if (cudaSetDevice(kv.first.first) == cudaSuccess) {
+          const cudaError_t err = cudaFree(kv.second);
+          if (err == cudaErrorCudartUnloading) break;
+        }
+      }
+    }
+    if (have_saved) (void)cudaSetDevice(saved_dev);
+    (void)cudaGetLastError();
+  }
+};
+
 inline unsigned int* DqPipeTileCounter(cudaStream_t stream) {
-  static std::mutex ring_mutex;
-  static std::map<std::pair<int, cudaStream_t>, unsigned int*> ring;
+  static DqPipeCounterRing ring;
   int device = 0;
   const cudaError_t d = cudaGetDevice(&device);
   if (d != cudaSuccess) dq_detail::RaiseCuda("flash_sca native bwd dQ pipe: cudaGetDevice", d);
   unsigned int* p = nullptr;
   {
-    const std::lock_guard<std::mutex> lock(ring_mutex);
-    unsigned int*& slot = ring[std::make_pair(device, stream)];
+    const std::lock_guard<std::mutex> lock(ring.mutex);
+    unsigned int*& slot = ring.slots[std::make_pair(device, stream)];
     if (slot == nullptr) {
       const cudaError_t a = cudaMalloc(reinterpret_cast<void**>(&slot), sizeof(unsigned int));
       if (a != cudaSuccess) dq_detail::RaiseCuda("flash_sca native bwd dQ pipe: tile counter", a);

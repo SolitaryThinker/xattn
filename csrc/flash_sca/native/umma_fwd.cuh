@@ -106,7 +106,8 @@ struct ForwardPlan {
   static constexpr int kSlotOff = kBarOff + kBarCount * 8;
   static constexpr int kRedOff = kSlotOff + 16;  // kWarps x 4 int32
   static constexpr int kSegOff = kRedOff + kWarps * 16;
-  static constexpr int kSmemBytes = kSegOff + kBN * 8;
+  static constexpr int kNfOff = kSegOff + kBN * 8;
+  static constexpr int kSmemBytes = kNfOff + 8;
   // TMEM columns.
   static constexpr int kSCol = 0;
   static constexpr int kOCol = kBN;
@@ -147,6 +148,148 @@ struct ElemTraits<__half> {
            (static_cast<uint32_t>(__half_as_ushort(__float2half_rn(hi))) << 16);
   }
 };
+
+template <class Elem>
+__device__ __forceinline__ float ElemToFloat(Elem x);
+template <>
+__device__ __forceinline__ float ElemToFloat<__nv_bfloat16>(__nv_bfloat16 x) {
+  return __bfloat162float(x);
+}
+template <>
+__device__ __forceinline__ float ElemToFloat<__half>(__half x) {
+  return __half2float(x);
+}
+
+template <class Elem>
+__device__ __forceinline__ float UnpackBits16(uint16_t bits);
+template <>
+__device__ __forceinline__ float UnpackBits16<__nv_bfloat16>(uint16_t bits) {
+  return __bfloat162float(__ushort_as_bfloat16(bits));
+}
+template <>
+__device__ __forceinline__ float UnpackBits16<__half>(uint16_t bits) {
+  return __half2float(__ushort_as_half(bits));
+}
+
+template <class Elem, int kWords>
+__device__ __forceinline__ float SelectPackedU32(const uint32_t (&pk)[kWords], int c) {
+  const int widx = c >> 1;
+  uint32_t w = 0u;
+#pragma unroll
+  for (int i = 0; i < kWords; ++i) {
+    if (i == widx) w = pk[i];
+  }
+  const uint16_t bits = static_cast<uint16_t>((c & 1) ? (w >> 16) : (w & 0xffffu));
+  return UnpackBits16<Elem>(bits);
+}
+
+template <class Elem, int kWords>
+__device__ __forceinline__ float SelectPackedF32(const float (&pk_f)[32], int c) {
+  const int widx = c >> 1;
+  uint32_t w = 0u;
+#pragma unroll
+  for (int i = 0; i < kWords; ++i) {
+    if (i == widx) w = __float_as_uint(pk_f[i]);
+  }
+  const uint16_t bits = static_cast<uint16_t>((c & 1) ? (w >> 16) : (w & 0xffffu));
+  return UnpackBits16<Elem>(bits);
+}
+
+template <class Elem>
+__device__ __forceinline__ uint32_t NonFiniteMask2(uint32_t w);
+template <>
+__device__ __forceinline__ uint32_t NonFiniteMask2<__nv_bfloat16>(uint32_t w) {
+  return ((w & 0x7f807f80u) + 0x00800080u) & 0x80008000u;
+}
+template <>
+__device__ __forceinline__ uint32_t NonFiniteMask2<__half>(uint32_t w) {
+  return ((w & 0x7c007c00u) + 0x04000400u) & 0x80008000u;
+}
+
+template <class Elem>
+__device__ __forceinline__ uint32_t SanitizeNonFinite2(uint32_t w) {
+  const uint32_t nf = NonFiniteMask2<Elem>(w);
+  if (nf == 0u) return w;
+  if (nf & 0x00008000u) w &= 0xffff0000u;
+  if (nf & 0x80000000u) w &= 0x0000ffffu;
+  return w;
+}
+
+template <class Elem>
+__device__ __forceinline__ uint4 SanitizeNonFiniteU4(uint4 v) {
+  v.x = SanitizeNonFinite2<Elem>(v.x);
+  v.y = SanitizeNonFinite2<Elem>(v.y);
+  v.z = SanitizeNonFinite2<Elem>(v.z);
+  v.w = SanitizeNonFinite2<Elem>(v.w);
+  return v;
+}
+
+template <class Elem>
+__device__ __forceinline__ const Elem* OrigVRowPtr(const Params& p, int64_t b, int64_t kvh,
+                                                   int64_t key_idx) {
+  if (key_idx < 0 || key_idx >= p.total_length) return nullptr;
+  if (p.prev_length > 0 && key_idx < p.prev_length) {
+    const Operand& op = p.prev_v;
+    return static_cast<const Elem*>(op.ptr) + b * op.batch_stride + key_idx * op.row_stride +
+           kvh * op.head_stride;
+  }
+  const Operand& op = p.v;
+  const int64_t cur_k = key_idx - p.prev_length;
+  return static_cast<const Elem*>(op.ptr) + b * op.batch_stride + cur_k * op.row_stride +
+         kvh * op.head_stride;
+}
+
+// Scan `kSlabs` contiguous 64-col slabs (`kKeys` rows x 128 B each) for non-finite BF16/FP16
+// elements using one full warp (32 lanes). Sanitizes any non-finite element in-place to +0.0
+// so masked 0.0 * NaN / 0.0 * Inf never leaks into clean rows during tcgen05.mma, and returns
+// the per-key bitmask of keys that had non-finite elements (for exact post-MMA fixup).
+template <class Elem, int kKeys, int kSlabs>
+__device__ __forceinline__ bool WarpScanSanitizeV(unsigned char* sv_stage, int lane,
+                                                  uint64_t (&out_mask)[2]) {
+  static_assert(kKeys == 64 || kKeys == 128, "kKeys must be 64 or 128");
+  constexpr int kSlabBytes = kKeys * 128;
+  bool any_sanitized = false;
+  out_mask[0] = 0ull;
+  out_mask[1] = 0ull;
+#pragma unroll
+  for (int kh = 0; kh < kKeys / 32; ++kh) {
+    const int key = kh * 32 + lane;
+    uint32_t key_nf = 0u;
+#pragma unroll
+    for (int sl = 0; sl < kSlabs; ++sl) {
+      uint4* const row = reinterpret_cast<uint4*>(sv_stage + sl * kSlabBytes + key * 128);
+      uint32_t slab_nf = 0u;
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        const int idx = (u + lane) & 7;
+        const uint4 v = row[idx];
+        slab_nf |= NonFiniteMask2<Elem>(v.x) | NonFiniteMask2<Elem>(v.y) |
+                   NonFiniteMask2<Elem>(v.z) | NonFiniteMask2<Elem>(v.w);
+      }
+      if (slab_nf != 0u) {
+        key_nf |= slab_nf;
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+          const int idx = (u + lane) & 7;
+          row[idx] = SanitizeNonFiniteU4<Elem>(row[idx]);
+        }
+      }
+    }
+    const uint32_t ballot = __ballot_sync(0xffffffffu, key_nf != 0u);
+    if (ballot != 0u) {
+      any_sanitized = true;
+      if (kh == 0) out_mask[0] |= static_cast<uint64_t>(ballot);
+      else if (kh == 1) out_mask[0] |= static_cast<uint64_t>(ballot) << 32;
+      else if (kh == 2) out_mask[1] |= static_cast<uint64_t>(ballot);
+      else out_mask[1] |= static_cast<uint64_t>(ballot) << 32;
+    }
+  }
+  if (any_sanitized) {
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+  }
+  __syncwarp();
+  return any_sanitized;
+}
 
 __device__ __forceinline__ int WarpMin(int v) {
   for (int o = 16; o; o >>= 1) v = min(v, __shfl_xor_sync(0xffffffffu, v, o));
@@ -243,6 +386,7 @@ __global__ void __launch_bounds__(kThreads) ForwardKernel(
   uint32_t* const tmem_slot = reinterpret_cast<uint32_t*>(smem + Plan::kSlotOff);
   int32_t* const red = reinterpret_cast<int32_t*>(smem + Plan::kRedOff);
   int64_t* const kseg = reinterpret_cast<int64_t*>(smem + Plan::kSegOff);
+  uint64_t* const sm_nf_mask = reinterpret_cast<uint64_t*>(smem + Plan::kNfOff);
 
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -455,20 +599,28 @@ __global__ void __launch_bounds__(kThreads) ForwardKernel(
     // or < 0 such a product is NaN or +inf and one masked element would poison the
     // row sum and the lse. Valid for every finite scale
     // including 0 and negative, at every level.
+    uint64_t vis_mask = 0xffffffffffffffffull;
     float tmax = -INFINITY;
     if (live) {
       if (full) {
 #pragma unroll
         for (int c = 0; c < kBN; ++c) tmax = fmaxf(tmax, sub ? s[c] : s[c] * sl2);
       } else {
+        vis_mask = 0ull;
 #pragma unroll
         for (int c = 0; c < kBN; ++c) {
           const int64_t j = kb + c;
           const bool ok = j <= bd.hi && j >= bd.lo && (!seg || kseg[c] == qseg);
-          if (ok) tmax = fmaxf(tmax, sub ? s[c] : s[c] * sl2);
-          else s[c] = -INFINITY;
+          if (ok) {
+            vis_mask |= 1ull << c;
+            tmax = fmaxf(tmax, sub ? s[c] : s[c] * sl2);
+          } else {
+            s[c] = -INFINITY;
+          }
         }
       }
+    } else {
+      vis_mask = 0ull;
     }
 
     float alpha = 1.f;  // O/lsum rescale for this key tile; stays 1 when tmax is -inf
@@ -533,6 +685,14 @@ __global__ void __launch_bounds__(kThreads) ForwardKernel(
     }
     TmemStore32(lane_base | (tbase + Plan::kPCol), pv);
     TmemWaitSt();
+    if (!full) {
+      if (warp == 0) {
+        uint64_t nfm[2];
+        WarpScanSanitizeV<Elem, kBN, Plan::kSlabsV>(sv + stage * Plan::kSlabsV * Plan::kKvSlab,
+                                                    lane, nfm);
+        if (lane == 0) *sm_nf_mask = nfm[0];
+      }
+    }
     // Closes three TMEM handoffs at once: this row's P store -> the PV mma, the O
     // rescale -> the next PV mma, and the S read -> the next S mma (WAR).
     TmemFenceBeforeSync();
@@ -569,6 +729,45 @@ __global__ void __launch_bounds__(kThreads) ForwardKernel(
       MmaCommit(bar_pv);
     }
     MbarWait(bar_pv, static_cast<uint32_t>(nt & 1));
+    if (!full) {
+      const uint64_t nfm = *sm_nf_mask;
+      if (nfm != 0ull) {
+        const uint64_t hit = vis_mask & nfm;
+        if (__any_sync(0xffffffffu, hit != 0ull)) {
+          TmemFenceAfterSync();
+          float pk_f[32];
+          TmemLoad32(lane_base | (tbase + Plan::kPCol), pk_f);
+          TmemWaitLd();
+          for (int c = 0; c < kDv; c += 32) {
+            float o[32];
+            TmemLoad32(lane_base | (tbase + Plan::kOCol + c), o);
+            TmemWaitLd();
+            if (hit != 0ull) {
+              uint64_t m = hit;
+              while (m != 0ull) {
+                const int k = __ffsll(static_cast<long long>(m)) - 1;
+                m &= m - 1ull;
+                const float pval = SelectPackedF32<Elem, kBN / 2>(pk_f, k);
+                const Elem* const vrow = OrigVRowPtr<Elem>(p, b, kvh, kb + k);
+                if (vrow != nullptr) {
+                  for (int d = 0; d < 32; ++d) {
+                    const int col = c + d;
+                    if (col >= p.value_dim) break;
+                    const float vv = ElemToFloat<Elem>(vrow[col]);
+                    if (!isfinite(vv)) o[d] = fmaf(pval, vv, o[d]);
+                  }
+                }
+              }
+            }
+            uint32_t ow[32];
+#pragma unroll
+            for (int d = 0; d < 32; ++d) ow[d] = __float_as_uint(o[d]);
+            TmemStore32(lane_base | (tbase + Plan::kOCol + c), ow);
+          }
+          TmemWaitSt();
+        }
+      }
+    }
 
     if (t + Plan::kStages <= t1) issue_kv(t + Plan::kStages);
   }

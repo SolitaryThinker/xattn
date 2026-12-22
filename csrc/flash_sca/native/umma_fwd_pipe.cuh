@@ -162,11 +162,12 @@ struct Plan {
   static constexpr int kBarS = kBarVEmpty + kVS;
   static constexpr int kBarP = kBarS + kSB;
   static constexpr int kBarPv = kBarP + kSB;
-  static constexpr int kBarCount = kBarPv + kSB;
+  static constexpr int kBarNf = kBarPv + kSB;
+  static constexpr int kBarCount = kBarNf + 1;
   static constexpr int kXchBytes = kSmWarps == 8 ? 2 * 2 * kPipeRows * 4 : 0;
   // SMEM without the row sum's ones slabs (the layout below with kVStageBytes = kVTileBytes).
   static constexpr int kSmemBaseBytes =
-      kVOff + kVS * kVTileBytes + ((kBarCount * 8 + 15) / 16) * 16 + 16 + 4 * 16 + kXchBytes;
+      kVOff + kVS * kVTileBytes + ((kBarCount * 8 + 15) / 16) * 16 + 16 + 4 * 16 + 16 + kXchBytes;
   static constexpr bool kRowSumMma =
       kAllowRowSumMma_ && kDv_ + 16 <= 256 && kDv_ + 16 + kSB_ * kKeys <= (kTwoCtas ? 256 : 512) &&
       kSmemBaseBytes + kVS * kKvSlabBytes <= 232448 &&
@@ -175,7 +176,8 @@ struct Plan {
   static constexpr int kBarOff = kVOff + kVS * kVStageBytes;
   static constexpr int kSlotOff = kBarOff + ((kBarCount * 8 + 15) / 16) * 16;
   static constexpr int kRedOff = kSlotOff + 16;
-  static constexpr int kXchOff = kRedOff + 4 * 16;          // 4 row warps x 4 int32
+  static constexpr int kNfOff = kRedOff + 4 * 16;            // 2 x uint64_t non-finite V key mask
+  static constexpr int kXchOff = kNfOff + 16;                // 4 row warps x 4 int32
   static constexpr int kSmemBytes = kXchOff + kXchBytes;
   // TMEM columns: O at 0..Dv-1, then (kRowSumMma) L at Dv..Dv+15 (the PV accumulator's tail),
   // then the S ring.
@@ -640,6 +642,7 @@ __global__ void __launch_bounds__(
   const uint32_t bar0 = SmemAddr(smem + Pl::kBarOff);
   uint32_t* const tmem_slot = reinterpret_cast<uint32_t*>(smem + Pl::kSlotOff);
   int32_t* const red = reinterpret_cast<int32_t*>(smem + Pl::kRedOff);
+  uint64_t* const sm_nf_mask = reinterpret_cast<uint64_t*>(smem + Pl::kNfOff);
   float* const xch = reinterpret_cast<float*>(smem + Pl::kXchOff);
 
   const int tid = threadIdx.x;
@@ -754,7 +757,7 @@ __global__ void __launch_bounds__(
       for (int x = 0; x < Pl::kBarCount; ++x) {
         if (x == Pl::kBarQ) continue;  // the producer's
         const bool is_p = x >= Pl::kBarP && x < Pl::kBarP + kSB;
-        MbarInit(bar(x), is_p ? Pl::kSmThreads : 1);
+        MbarInit(bar(x), is_p ? Pl::kSmThreads : (x == Pl::kBarNf ? 32 : 1));
       }
       MbarInitFence();
     }
@@ -981,6 +984,7 @@ __global__ void __launch_bounds__(
       RingPos<kSB> s_b;    // S buffer of the next S
       RingPos<Pl::kVS> p_v;  // V stage of the next PV
       RingPos<kSB> p_b;    // S/P buffer of the next PV
+      const bool mma_seg = detail::SegmentTest(p, b);
       // Issue form, one rule over the plan's residency: where one CTA holds the SM, each
       // MMA and commit elects its own lane (kPerMmaElect); where two CTAs share it, one election
       // covers each group. Same MMAs, operands, order and commits either way.
@@ -1039,8 +1043,20 @@ __global__ void __launch_bounds__(
       auto issue_pv = [&](int j) {
         const int st = p_v.st;
         const int buf = p_b.st;
+        const int kb = (t1 - j) * Pl::kKeys;
+        const bool full = !mma_seg && kb >= max_lo && kb + Pl::kKeys - 1 <= min_hi;
         MbarWait(bar(Pl::kBarP + buf), p_b.ph);
         MbarWait(bar(Pl::kBarVFull + st), p_v.ph);
+        if (!full) {
+          uint64_t nfm[2];
+          WarpScanSanitizeV<E, Pl::kKeys, Pl::kPipeSlabsV>(sv + st * Pl::kVStageBytes, lane, nfm);
+          if (lane == 0) {
+            sm_nf_mask[0] = nfm[0];
+            sm_nf_mask[1] = nfm[1];
+          }
+          __syncwarp();
+          Arrive(bar(Pl::kBarNf));
+        }
         TmemFenceAfterSync();
         __syncwarp();
         const uint64_t vd = v_desc0 + static_cast<uint64_t>(st * (Pl::kVStageBytes >> 4));
@@ -1107,6 +1123,7 @@ __global__ void __launch_bounds__(
       // same addresses and the loads broadcast; on the timed rows seg is false and this is dead.
       // Loop-invariant: formed once before the tile loop, not per tile.
       const int64_t* const kplane = seg ? p.k_segment + b * nt_total : nullptr;
+      uint32_t nf_ph = 0u;
 
       for (int j = 0; j < n; ++j) {
         const int buf = j % kSB;
@@ -1293,10 +1310,10 @@ __global__ void __launch_bounds__(
               for (int x = 0; x < 16; ++x) {
                 const float2 p0 = Fmul2(make_float2(o[2 * x], o[2 * x + 1]), a2);
                 const float2 p1 = Fmul2(make_float2(o[32 + 2 * x], o[32 + 2 * x + 1]), a2);
-                w0[2 * x] = __float_as_uint(clear ? 0.f : p0.x);
-                w0[2 * x + 1] = __float_as_uint(clear ? 0.f : p0.y);
-                w1[2 * x] = __float_as_uint(clear ? 0.f : p1.x);
-                w1[2 * x + 1] = __float_as_uint(clear ? 0.f : p1.y);
+                w0[2 * x] = __float_as_uint((clear && !isnan(o[2 * x])) ? 0.f : p0.x);
+                w0[2 * x + 1] = __float_as_uint((clear && !isnan(o[2 * x + 1])) ? 0.f : p0.y);
+                w1[2 * x] = __float_as_uint((clear && !isnan(o[32 + 2 * x])) ? 0.f : p1.x);
+                w1[2 * x + 1] = __float_as_uint((clear && !isnan(o[32 + 2 * x + 1])) ? 0.f : p1.y);
               }
               TmemStore32(lane_base | (tbase + Pl::kOCol + ocol0 + c), w0);
               TmemStore32(lane_base | (tbase + Pl::kOCol + ocol0 + c + 32), w1);
@@ -1312,8 +1329,8 @@ __global__ void __launch_bounds__(
 #pragma unroll
               for (int x = 0; x < 16; ++x) {
                 const float2 p0 = Fmul2(make_float2(o[2 * x], o[2 * x + 1]), a2);
-                w0[2 * x] = __float_as_uint(clear ? 0.f : p0.x);
-                w0[2 * x + 1] = __float_as_uint(clear ? 0.f : p0.y);
+                w0[2 * x] = __float_as_uint((clear && !isnan(o[2 * x])) ? 0.f : p0.x);
+                w0[2 * x + 1] = __float_as_uint((clear && !isnan(o[2 * x + 1])) ? 0.f : p0.y);
               }
               TmemStore32(lane_base | (tbase + Pl::kOCol + ocol0 + c), w0);
             }
@@ -1331,6 +1348,67 @@ __global__ void __launch_bounds__(
         TmemWaitSt();
         TmemFenceBeforeSync();
         Arrive(bar(Pl::kBarP + buf));
+        if (!full) {
+          MbarWait(bar(Pl::kBarNf), nf_ph);
+          nf_ph ^= 1u;
+          const uint64_t nfm0 = sm_nf_mask[0];
+          const uint64_t nfm1 = (Pl::kKeys == 128) ? sm_nf_mask[1] : 0ull;
+          if ((nfm0 | nfm1) != 0ull) {
+            MbarWait(bar(Pl::kBarPv + buf), static_cast<uint32_t>((j / kSB) & 1));
+            TmemFenceAfterSync();
+            const uint64_t nfm[2] = {nfm0, nfm1};
+            float* const xb = (kHalves == 2) ? (xch + (j & 1) * 2 * kPipeRows) : nullptr;
+            for (int kw = 0; kw < Pl::kKeys / 64; ++kw) {
+              uint64_t m = nfm[kw];
+              while (m != 0ull) {
+                const int kl = __ffsll(static_cast<long long>(m)) - 1;
+                m &= m - 1ull;
+                const int kg = kw * 64 + kl;
+                const int64_t key_idx = static_cast<int64_t>(kb + kg);
+                bool ok_k = false;
+                float pval = 0.f;
+                if constexpr (kHalves == 2) {
+                  const int owner_h = (kg >= kCols) ? 1 : 0;
+                  if (h == owner_h) {
+                    ok_k = live && key_idx >= bd.lo && key_idx <= bd.hi &&
+                           (!seg || (key_idx < nt_total && kplane[key_idx] == qseg));
+                    xb[row] = ok_k ? SelectPackedU32<E, kCols / 2>(pk, kg - owner_h * kCols) : 0.f;
+                    xb[kPipeRows + row] = ok_k ? 1.f : 0.f;
+                  }
+                  NamedSync(1 + g, 64);
+                  ok_k = xb[kPipeRows + row] != 0.f;
+                  pval = xb[row];
+                } else {
+                  ok_k = live && key_idx >= bd.lo && key_idx <= bd.hi &&
+                         (!seg || (key_idx < nt_total && kplane[key_idx] == qseg));
+                  if (ok_k) pval = SelectPackedU32<E, kCols / 2>(pk, kg);
+                }
+                if (__any_sync(0xffffffffu, ok_k)) {
+                  const E* const vrow = OrigVRowPtr<E>(p, b, kvh, key_idx);
+                  for (int c = 0; c < kOCols; c += 32) {
+                    float o[32];
+                    Ld32(lane_base | (tbase + Pl::kOCol + ocol0 + c), o);
+                    if (ok_k && vrow != nullptr) {
+                      for (int d = 0; d < 32; ++d) {
+                        const int col = ocol0 + c + d;
+                        if (col >= p.value_dim) break;
+                        const float vv = ElemToFloat<E>(vrow[col]);
+                        if (!isfinite(vv)) o[d] = fmaf(pval, vv, o[d]);
+                      }
+                    }
+                    uint32_t ow[32];
+#pragma unroll
+                    for (int d = 0; d < 32; ++d) ow[d] = __float_as_uint(o[d]);
+                    TmemStore32(lane_base | (tbase + Pl::kOCol + ocol0 + c), ow);
+                  }
+                  TmemWaitSt();
+                }
+                if constexpr (kHalves == 2) NamedSync(1 + g, 64);
+              }
+            }
+            TmemFenceBeforeSync();
+          }
+        }
       }
 
       // -------------------------------------------------------------- epilogue
@@ -1527,6 +1605,8 @@ struct PersistTileInfo {
   int32_t max_lo;
   int32_t min_hi;
   int32_t valid;
+  int32_t pair_max_lo;
+  int32_t pair_min_hi;
 };
 
 template <int kKS_, int kW_, int kWv_>
@@ -1585,11 +1665,13 @@ struct PersistPlan {
   static constexpr int kBarP = kBarS + kSB;
   static constexpr int kBarPv = kBarP + kSB;
   static constexpr int kBarSC = kBarPv + kSB;  // split P: S(j) loaded by the softmax
-  static constexpr int kBarCount = kBarSC + 1;
+  static constexpr int kBarNf = kBarSC + 1;    // !full V non-finite mask published
+  static constexpr int kBarCount = kBarNf + 1;
   static constexpr int kBarOff = kVOff + kVS * kVTileBytes;
   static constexpr int kSlotOff = kBarOff + ((kBarCount * 8 + 15) / 16) * 16;
   static constexpr int kTileRingOff = kSlotOff + 16;
-  static constexpr int kSmemBytes = kTileRingOff + 4 * static_cast<int>(sizeof(PersistTileInfo));
+  static constexpr int kNfOff = kTileRingOff + 4 * static_cast<int>(sizeof(PersistTileInfo));
+  static constexpr int kSmemBytes = kNfOff + 8;
   static constexpr int kPCol = kSCol + kSB * kBufCols;     // split P: packed P(j), 32 columns
   static constexpr int kQhCol = kPCol + kKeys / 2;         // split P: Q dims 0..63, 32 columns
   static constexpr int kQhSteps = kSplitP ? 4 : 0;         // S k-steps whose A is in TMEM
@@ -1689,11 +1771,11 @@ __device__ __forceinline__ PersistTileInfo DecodePersistWork(const UmmaLaunchPar
     const bool full_rows = (q_row0 + kPipeRows <= p.q_length);
     min_lo = static_cast<int>(lo0);
     max_lo = full_rows ? static_cast<int>(lo1) : INT_MAX;
-    min_hi = full_rows ? static_cast<int>(min(pos0, p.total_length - 1)) : -1;
+    min_hi = full_rows ? static_cast<int>(min(pos0 - (p.strict ? 1 : 0), p.total_length - 1)) : -1;
   }
   const int t0 = min_lo / 64;
   const int n = (min_lo <= max_hi && t0 <= t1) ? (t1 - t0 + 1) : 0;
-  return PersistTileInfo{b, qt, hq, kvh_i, t0, t1, n, max_lo, min_hi, 1};
+  return PersistTileInfo{b, qt, hq, kvh_i, t0, t1, n, max_lo, min_hi, 1, max_lo, min_hi};
 }
 
 template <class E, int kKS, int kW, int kWv>
@@ -1712,6 +1794,7 @@ __global__ void __launch_bounds__(32 * 6, 2)
   const uint32_t bar0 = SmemAddr(smem + Pl::kBarOff);
   uint32_t* const tmem_slot = reinterpret_cast<uint32_t*>(smem + Pl::kSlotOff);
   PersistTileInfo* const tile_ring = reinterpret_cast<PersistTileInfo*>(smem + Pl::kTileRingOff);
+  uint64_t* const sm_nf_mask = reinterpret_cast<uint64_t*>(smem + Pl::kNfOff);
 
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -1723,8 +1806,9 @@ __global__ void __launch_bounds__(32 * 6, 2)
     if (lane == 0) {
       if ((SmemAddr(smem) & 1023u) != 0u) __trap();
       for (int x = 0; x < Pl::kBarCount; ++x) {
-        const bool is_p = (x >= Pl::kBarP && x < Pl::kBarP + Pl::kSB) || x == Pl::kBarSC;
-        MbarInit(bar(x), is_p ? Pl::kSmThreads : 1);
+        const bool is_p = (x >= Pl::kBarP && x < Pl::kBarP + Pl::kSB) || x == Pl::kBarSC ||
+                          x == Pl::kBarOStoreDone;
+        MbarInit(bar(x), is_p ? Pl::kSmThreads : (x == Pl::kBarNf ? 32 : 1));
       }
       MbarInitFence();
     }
@@ -1884,11 +1968,18 @@ __global__ void __launch_bounds__(32 * 6, 2)
       s_b.Next();
       ++s_step;
     };
-    auto issue_pv = [&](int j_tile) {
+    auto issue_pv = [&](int j_tile, bool tile_full) {
       const int st = p_v.st;
       const int buf = p_b.st;
       MbarWait(bar(Pl::kBarP + buf), p_b.ph);
       MbarWait(bar(Pl::kBarVFull + st), p_v.ph);
+      if (!tile_full) {
+        uint64_t nfm[2];
+        WarpScanSanitizeV<E, Pl::kKeys, Pl::kPipeSlabsV>(sv + st * Pl::kVTileBytes, lane, nfm);
+        if (lane == 0) *sm_nf_mask = nfm[0];
+        __syncwarp();
+        Arrive(bar(Pl::kBarNf));
+      }
       TmemFenceAfterSync();
       __syncwarp();
       const uint64_t vd = v_desc0 + static_cast<uint64_t>(st * (Pl::kVTileBytes >> 4));
@@ -1911,8 +2002,9 @@ __global__ void __launch_bounds__(32 * 6, 2)
     for (int tile_t = 0;; ++tile_t) {
       const int slot = tile_t & 3;
       MbarWait(bar(Pl::kBarTile + slot), static_cast<uint32_t>((tile_t >> 2) & 1));
-      if (tile_ring[slot].valid == 0) break;
-      const int n = tile_ring[slot].n;
+      const PersistTileInfo ti = tile_ring[slot];
+      if (ti.valid == 0) break;
+      const int n = ti.n;
       MbarWait(bar(Pl::kBarQ), static_cast<uint32_t>(tile_t & 1));
       if (n <= 0) {
         if (lane == 0) Arrive(bar(Pl::kBarQEmpty));
@@ -1941,7 +2033,9 @@ __global__ void __launch_bounds__(32 * 6, 2)
       issue_s(/*is_last_s=*/(n == 1));
       for (int j = 0; j < n; ++j) {
         if (j + 1 < n) issue_s(/*is_last_s=*/(j + 1 == n - 1));
-        issue_pv(j);
+        const int kb = (ti.t1 - j) * Pl::kKeys;
+        const bool tile_full = (kb >= ti.max_lo && kb + Pl::kKeys - 1 <= ti.min_hi);
+        issue_pv(j, tile_full);
       }
     }
   } else {
@@ -1958,6 +2052,7 @@ __global__ void __launch_bounds__(32 * 6, 2)
     // Split P: whether a PV has been issued before (P(j) may overwrite P(j - 1) only once PV(j - 1)
     // has completed; the first P of this CTA has no predecessor).
     bool have_prev = false;
+    uint32_t nf_ph = 0u;
 
     for (int tile_t = 0;; ++tile_t) {
       const int slot = tile_t & 3;
@@ -1980,7 +2075,8 @@ __global__ void __launch_bounds__(32 * 6, 2)
         MbarWait(bar(Pl::kBarS + buf), sm_cur.ph);
         TmemFenceAfterSync();
 
-        bool use_full = (kb >= ti.max_lo && kb + Pl::kKeys - 1 <= ti.min_hi);
+        const bool tile_full = (kb >= ti.max_lo && kb + Pl::kKeys - 1 <= ti.min_hi);
+        bool use_full = tile_full;
         int lo_c = 0, hi_c = 63;
         if (!use_full) {
           lo_c = live ? bd.lo - kb : 1;
@@ -2004,6 +2100,8 @@ __global__ void __launch_bounds__(32 * 6, 2)
             TmemWaitSt();
             TmemFenceBeforeSync();
             Arrive(bar(Pl::kBarP + buf));
+            MbarWait(bar(Pl::kBarNf), nf_ph);
+            nf_ph ^= 1u;
             sm_prev = sm_cur;
             sm_cur.Next();
             have_prev = true;
@@ -2020,6 +2118,7 @@ __global__ void __launch_bounds__(32 * 6, 2)
           Arrive(bar(Pl::kBarSC));
         }
 
+        uint32_t vis[2] = {0xffffffffu, 0xffffffffu};
         float tmax = -INFINITY;
         if (use_full) {
           // 4-accumulator contiguous-triplet FMNMX3 reduction: s[c], s[c+1], s[c+2] sit in
@@ -2039,7 +2138,6 @@ __global__ void __launch_bounds__(32 * 6, 2)
           e1 = fmaxf(e1, fmaxf(s[62], s[63]));
           tmax = fmaxf(fmaxf(e0, e1), fmaxf(e2, e3)) * sl2;
         } else {
-          uint32_t vis[2];
 #pragma unroll
           for (int w = 0; w < 2; ++w) {
             const int lo = min(max(lo_c - 32 * w, 0), 32);
@@ -2111,7 +2209,9 @@ __global__ void __launch_bounds__(32 * 6, 2)
         }
 
         if (any_need) {
-          if constexpr (!Pl::kSplitP) MbarWait(bar(Pl::kBarPv + sm_prev.st), sm_prev.ph);
+          if constexpr (!Pl::kSplitP) {
+            if (have_prev) MbarWait(bar(Pl::kBarPv + sm_prev.st), sm_prev.ph);
+          }
           TmemFenceAfterSync();
           const float a = need ? alpha : 1.f;
           const bool clear = need && alpha == 0.f;
@@ -2125,10 +2225,10 @@ __global__ void __launch_bounds__(32 * 6, 2)
             for (int x = 0; x < 16; ++x) {
               const float2 p0 = Fmul2(make_float2(o[2 * x], o[2 * x + 1]), a2);
               const float2 p1 = Fmul2(make_float2(o[32 + 2 * x], o[32 + 2 * x + 1]), a2);
-              w0[2 * x] = __float_as_uint(clear ? 0.f : p0.x);
-              w0[2 * x + 1] = __float_as_uint(clear ? 0.f : p0.y);
-              w1[2 * x] = __float_as_uint(clear ? 0.f : p1.x);
-              w1[2 * x + 1] = __float_as_uint(clear ? 0.f : p1.y);
+              w0[2 * x] = __float_as_uint((clear && !isnan(o[2 * x])) ? 0.f : p0.x);
+              w0[2 * x + 1] = __float_as_uint((clear && !isnan(o[2 * x + 1])) ? 0.f : p0.y);
+              w1[2 * x] = __float_as_uint((clear && !isnan(o[32 + 2 * x])) ? 0.f : p1.x);
+              w1[2 * x + 1] = __float_as_uint((clear && !isnan(o[32 + 2 * x + 1])) ? 0.f : p1.y);
             }
             TmemStore32(lane_base | (tbase + Pl::kOCol + c), w0);
             TmemStore32(lane_base | (tbase + Pl::kOCol + c + 32), w1);
@@ -2140,12 +2240,61 @@ __global__ void __launch_bounds__(32 * 6, 2)
         sm_prev = sm_cur;
         sm_cur.Next();
         have_prev = true;
+        if (!tile_full) {
+          MbarWait(bar(Pl::kBarNf), nf_ph);
+          nf_ph ^= 1u;
+          const uint64_t nfm = *sm_nf_mask;
+          if (nfm != 0ull) {
+            const uint64_t row_vis =
+                (static_cast<uint64_t>(vis[1]) << 32) | static_cast<uint64_t>(vis[0]);
+            const uint64_t hit = row_vis & nfm;
+            if (__any_sync(0xffffffffu, hit != 0ull)) {
+              MbarWait(bar(Pl::kBarPv + sm_prev.st), sm_prev.ph);
+              have_prev = false;
+              TmemFenceAfterSync();
+              float pk_f[32];
+              if constexpr (Pl::kSplitP) {
+                Ld32(lane_base | (tbase + Pl::kPCol), pk_f);
+              }
+#pragma unroll 1
+              for (int c = 0; c < kOCols; c += 32) {
+                float o[32];
+                Ld32(lane_base | (tbase + Pl::kOCol + c), o);
+                if (hit != 0ull) {
+                  uint64_t m = hit;
+                  while (m != 0ull) {
+                    const int k = __ffsll(static_cast<long long>(m)) - 1;
+                    m &= m - 1ull;
+                    const float pval = Pl::kSplitP ? SelectPackedF32<E, 32>(pk_f, k)
+                                                   : SelectPackedU32<E, 32>(pk, k);
+                    const E* const vrow = OrigVRowPtr<E>(p, ti.b, ti.kvh, kb + k);
+                    if (vrow != nullptr) {
+                      for (int d = 0; d < 32; ++d) {
+                        const int col = c + d;
+                        if (col >= p.value_dim) break;
+                        const float vv = ElemToFloat<E>(vrow[col]);
+                        if (!isfinite(vv)) o[d] = fmaf(pval, vv, o[d]);
+                      }
+                    }
+                  }
+                }
+                uint32_t ow[32];
+#pragma unroll
+                for (int d = 0; d < 32; ++d) ow[d] = __float_as_uint(o[d]);
+                TmemStore32(lane_base | (tbase + Pl::kOCol + c), ow);
+              }
+              TmemWaitSt();
+              TmemFenceBeforeSync();
+            }
+          }
+        }
       }
 
       // -------------------------------------------------------------- Epilogue (stages into sv!)
       const float inv = lsum > 0.f ? 1.f / lsum : 0.f;
-      if (ti.n > 0) {
+      if (ti.n > 0 && have_prev) {
         MbarWait(bar(Pl::kBarPv + sm_prev.st), sm_prev.ph);
+        have_prev = false;
         TmemFenceAfterSync();
       }
       E* const stage = reinterpret_cast<E*>(sv);
@@ -2206,8 +2355,9 @@ __global__ void __launch_bounds__(32 * 6, 2)
       }
       if (row == 0) {
         TmaStoreWaitRead();
-        Arrive(bar(Pl::kBarOStoreDone));
       }
+      NamedSync(kSmBarrierId, Pl::kSmThreads);
+      Arrive(bar(Pl::kBarOStoreDone));
     }
   }
 
