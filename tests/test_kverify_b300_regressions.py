@@ -715,6 +715,63 @@ def test_flash_sca_umma_baseline_parity_and_r128_bwd_edges(monkeypatch):
         f"BF16 level-0 full-tile FMA 0*Inf overwrote NaN: {out_bf[0, 127, :, 0]}"
     )
 
+    # 2c. FP16 Persistent causal row 127: CTA sanitizes keys 0..63 while warp uses full-warp FMA;
+    #     dot0 = 3 * 8192^2 + 96 at sl2 = 1.5 gives FMA exp +16 (FP16 packed +Inf) * V[0]=+Inf -> +Inf.
+    qr1 = torch.zeros((1, 128, 4, 128), dtype=torch.float16, device=device)
+    kr1 = torch.zeros((1, 128, 4, 128), dtype=torch.float16, device=device)
+    vr1 = torch.zeros((1, 128, 4, 128), dtype=torch.float16, device=device)
+    qr1[:, :, :, 0:3] = 8192.0
+    qr1[:, :, :, 16] = 1.0
+    kr1[:, 0, :, 0:3] = 8192.0
+    kr1[:, 0, :, 16] = 96.0
+    vr1[:, 0, :, 0] = float("inf")
+    out_r1 = xattn.flash_sca(qr1, kr1, vr1, chunk_size=128, scale=1.5 * math.log(2.0))
+    assert (out_r1[0, 127, :, 0] == float("inf")).all(), (
+        f"FP16 Persistent packed +Inf * V[0]=+Inf lost +Inf: {out_r1[0, 127, :, 0]}"
+    )
+
+    # 2d. Segmented level-0 UMMA leaf (seg=True, sub=False) still contracts s*sl2 - m2 via FMA:
+    #     BF16 M=15*2^28, scores M+512 & M+256, sl2=9/8 -> FMA=-224 (0*Inf=NaN), split=0 (+Inf).
+    monkeypatch.setenv("XATTN_SCA_UMMA_FWD", "1")
+    qr2 = torch.zeros((1, 64, 4, 128), dtype=torch.bfloat16, device=device)
+    kr2 = torch.zeros((1, 64, 4, 128), dtype=torch.bfloat16, device=device)
+    vr2 = torch.zeros((1, 64, 4, 128), dtype=torch.bfloat16, device=device)
+    seg2 = torch.ones((1, 64), dtype=torch.int64, device=device)
+    seg2[:, 2] = 2  # non-monotonic segment forces seg=True in UMMA leaf
+    qr2[:, :, :, 0] = 1.0
+    qr2[:, :, :, 16] = 1.0
+    kr2[:, 0, :, 0] = 15.0 * (2.0**28)
+    kr2[:, 0, :, 16] = 512.0
+    kr2[:, 1, :, 0] = 15.0 * (2.0**28)
+    kr2[:, 1, :, 16] = 256.0
+    vr2[:, 1, :, 0] = float("inf")
+    out_r2 = xattn.flash_sca(qr2, kr2, vr2, chunk_size=128, scale=(9.0 / 8.0) * math.log(2.0), segment_idx=seg2)
+    assert torch.isnan(out_r2[0, 3, :, 0]).all(), (
+        f"Segmented level-0 UMMA leaf FMA 0*Inf overwrote NaN: {out_r2[0, 3, :, 0]}"
+    )
+    monkeypatch.delenv("XATTN_SCA_UMMA_FWD", raising=False)
+
+    # 2e. Masked BF16 Persistent row 32: M=3*2^32, sl2=1.5, scores M+3072 (keys 0,16,32) and
+    #     M+2048 (key 1, V=-Inf), V[16]=V[32]=2^127. Split weight is 1.0 while raw FP64 diff is -1536;
+    #     replay must return -Inf (not 0.0 * -Inf = NaN).
+    qr3 = torch.zeros((1, 128, 4, 128), dtype=torch.bfloat16, device=device)
+    kr3 = torch.zeros((1, 128, 4, 128), dtype=torch.bfloat16, device=device)
+    vr3 = torch.zeros((1, 128, 4, 128), dtype=torch.bfloat16, device=device)
+    qr3[:, :, :, 0] = 1.0
+    qr3[:, :, :, 16] = 1.0
+    for kk in (0, 16, 32):
+        kr3[:, kk, :, 0] = 3.0 * (2.0**32)
+        kr3[:, kk, :, 16] = 3072.0
+    kr3[:, 1, :, 0] = 3.0 * (2.0**32)
+    kr3[:, 1, :, 16] = 2048.0
+    vr3[:, 1, :, 0] = float("-inf")
+    vr3[:, 16, :, 0] = 2.0**127
+    vr3[:, 32, :, 0] = 2.0**127
+    out_r3 = xattn.flash_sca(qr3, kr3, vr3, chunk_size=128, scale=1.5 * math.log(2.0))
+    assert (out_r3[0, 32, :, 0] == float("-inf")).all(), (
+        f"Masked BF16 Persistent replay reintroduced 0*-Inf=NaN: {out_r3[0, 32, :, 0]}"
+    )
+
     # 3. Persistent forward + R128/generic backward on sole row 0 with score=2^32, scale=0.9 -> dV[0]=1.
     for bwd_arm in (None, "generic"):
         if bwd_arm is None:

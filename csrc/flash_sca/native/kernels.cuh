@@ -373,17 +373,6 @@ __device__ __forceinline__ float ElemMaxFinite<__nv_bfloat16>() {
   return __int_as_float(0x7f7f0000);
 }
 
-template <typename E>
-__device__ __forceinline__ constexpr bool CanFinitePvOverflow();
-template <>
-__device__ __forceinline__ constexpr bool CanFinitePvOverflow<__half>() {
-  return false;
-}
-template <>
-__device__ __forceinline__ constexpr bool CanFinitePvOverflow<__nv_bfloat16>() {
-  return true;
-}
-
 // Compute (a - b) * scale_log2 without FP32 subtraction overflow on finite scores
 // (e.g. -2^127 - +2^127 = -2^128), without 0 * +Inf = NaN or Inf underflow when
 // scale_log2 overflows for finite scale (e.g. scale = 3*2^126), and without
@@ -485,7 +474,7 @@ __device__ __forceinline__ float RecomputeOverflowedElemF64(
         has_m = true;
       }
       const double p_d = (dot_d == m_d) ? 1.0 : exp((dot_d - m_d) * scale_d);
-      num += p_d * static_cast<double>(v_f);
+      num += isfinite(v_f) ? (p_d * static_cast<double>(v_f)) : static_cast<double>(v_f);
       den += p_d;
     }
     running_max = new_max;
@@ -845,12 +834,11 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
       const bool ovf0 = ((ovf_acc[h] >> (2 * i)) & 1ull) != 0ull;
       const bool ovf1 = ((ovf_acc[h] >> (2 * i + 1)) & 1ull) != 0ull;
       const bool fix0 =
-          !nan_v0 && (ovf0 || (!nf0 && (!isfinite(x) || fabsf(x) > max_e)) ||
-                      (CanFinitePvOverflow<E>() && nf0 && isnan(x)));
+          !nan_v0 &&
+          (ovf0 || (!nf0 && (!isfinite(x) || fabsf(x) > max_e)) || (nf0 && isnan(x)));
       const bool fix1 =
           (col + 1 < p.value_dim) && !nan_v1 &&
-          (ovf1 || (!nf1 && (!isfinite(y) || fabsf(y) > max_e)) ||
-           (CanFinitePvOverflow<E>() && nf1 && isnan(y)));
+          (ovf1 || (!nf1 && (!isfinite(y) || fabsf(y) > max_e)) || (nf1 && isnan(y)));
       if (__builtin_expect(live && !nan_row && (fix0 || fix1), 0)) {
         const Bounds bd_h = h ? bound1 : bound0;
         const int64_t qseg_h = h ? seg1 : seg0;

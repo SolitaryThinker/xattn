@@ -319,34 +319,26 @@ __device__ __forceinline__ float UmmaScaledDiff(float a, float b, float scale, f
   return (diff == -INFINITY && scale_log2 == 0.f) ? -INFINITY : (diff * scale_log2);
 }
 
-template <class E>
-__device__ __forceinline__ constexpr bool UmmaCanFinitePvOverflow();
-template <>
-__device__ __forceinline__ constexpr bool UmmaCanFinitePvOverflow<__half>() {
-  return false;
-}
-template <>
-__device__ __forceinline__ constexpr bool UmmaCanFinitePvOverflow<__nv_bfloat16>() {
-  return true;
-}
-
 // Cold helper scanning visible V rows in [lo, hi] for columns in `cand_bits`.
 // Returns bitmask of columns with any non-finite V (`nf_cols`) and writes the
-// subset containing an explicit NaN (`*out_nan_cols`) in the same pass so
-// admitted V=NaN columns bypass scalar QK replay completely.
+// subset containing an explicit NaN (`*out_nan_cols`) in the same pass.
+// Non-NaN candidate outputs (`cand_bits & ~nan_o`) stop searching as soon as
+// any non-finite V is found; NaN candidate outputs (`nan_o`) stop as soon as
+// an explicit V=NaN is found so admitted V=NaN columns bypass QK replay.
 template <class E>
 __device__ __forceinline__ uint64_t FindNonFiniteAndNaNVCols(
-    uint64_t cand_bits, const Params& p, int64_t b, int64_t kvh, int col_base,
-    int lo, int hi, bool seg, int64_t q_seg, const int64_t* kseg_b,
+    uint64_t cand_bits, uint64_t nan_o, const Params& p, int64_t b, int64_t kvh,
+    int col_base, int lo, int hi, bool seg, int64_t q_seg, const int64_t* kseg_b,
     uint64_t* out_nan_cols) {
   uint64_t nf_cols = 0ull;
   uint64_t nan_cols = 0ull;
-  for (int k = lo; k <= hi && nan_cols != cand_bits; ++k) {
+  uint64_t done_cols = 0ull;
+  for (int k = lo; k <= hi && done_cols != cand_bits; ++k) {
     if (k < 0 || k >= p.total_length) continue;
     if (seg && kseg_b[k] != q_seg) continue;
     const E* const vrow = OrigVRowPtr<E>(p, b, kvh, k);
     if (vrow == nullptr) continue;
-    uint64_t rem = cand_bits & ~nan_cols;
+    uint64_t rem = cand_bits & ~done_cols;
     while (rem != 0ull) {
       const int idx = __ffsll(static_cast<long long>(rem)) - 1;
       rem &= rem - 1;
@@ -354,11 +346,13 @@ __device__ __forceinline__ uint64_t FindNonFiniteAndNaNVCols(
       if (col < p.value_dim) {
         const float vf = ElemToFloat<E>(vrow[col]);
         if (!isfinite(vf)) {
-          nf_cols |= 1ull << idx;
-          if (isnan(vf)) nan_cols |= 1ull << idx;
+          const uint64_t bit = 1ull << idx;
+          nf_cols |= bit;
+          if (isnan(vf)) nan_cols |= bit;
         }
       }
     }
+    done_cols = (nf_cols & ~nan_o) | nan_cols;
   }
   *out_nan_cols = nan_cols;
   return nf_cols;
@@ -397,12 +391,13 @@ __device__ __forceinline__ float UmmaFastExp2(float x) {
 }
 
 // Cold FP64 recovery for finite PV accumulator overflow, store-range overflow, or
-// spurious NaN caused by BF16 finite PV overflow combining with an admitted +-Inf V.
+// spurious NaN caused by sanitized non-finite V (finite PV overflow combining with
+// admitted +-Inf, or FP16 packed +Inf weight multiplying sanitized 0).
 // Walks keys in the caller kernel's exact kKeys-aligned tile order (ascending or
 // descending), skips admitted V=NaN columns immediately, and matches the issuing
 // tile's exact level-0 (FMA vs split multiply-add) or subtract-before-scale exponent
 // arithmetic for admitted non-finite V zero-weight checks.
-template <class E, int kN, int kKeys = 64, bool kDescending = false>
+template <class E, int kN, int kKeys = 64, bool kDescending = false, bool kAlwaysFma = false>
 __device__ __forceinline__ void UmmaFixOverflowedO(
     float (&o)[kN], const Params& p, int64_t b, int64_t hq, int64_t kvh, int64_t row,
     int col_base, int lo, int hi, bool seg, int64_t q_seg, const int64_t* kseg_b,
@@ -422,11 +417,8 @@ __device__ __forceinline__ void UmmaFixOverflowedO(
   if (__builtin_expect(nf_o == 0ull, 1)) return;
   uint64_t nan_v = 0ull;
   const uint64_t nf_v = FindNonFiniteAndNaNVCols<E>(
-      nf_o, p, b, kvh, col_base, lo, hi, seg, q_seg, kseg_b, &nan_v);
-  uint64_t fix = nf_o & ~nf_v;
-  if constexpr (UmmaCanFinitePvOverflow<E>()) {
-    fix |= nf_v & ~nan_v & nan_o;
-  }
+      nf_o, nan_o, p, b, kvh, col_base, lo, hi, seg, q_seg, kseg_b, &nan_v);
+  uint64_t fix = (nf_o & ~nf_v) | (nf_v & ~nan_v & nan_o);
   if (fix == 0ull) return;
   const int lo_c = max(lo, 0);
   const int hi_c = min(hi, static_cast<int>(p.total_length) - 1);
@@ -457,8 +449,8 @@ __device__ __forceinline__ void UmmaFixOverflowedO(
       const int k_lo = max(lo_c, kb);
       const int k_hi = min(hi_c, kb + kKeys - 1);
       const bool tile_is_full =
-          !seg && ((kb >= cta_full_lo && kb + kKeys - 1 <= cta_full_hi) ||
-                   (kb >= warp_full_lo && kb + kKeys - 1 <= warp_full_hi));
+          kAlwaysFma || (!seg && ((kb >= cta_full_lo && kb + kKeys - 1 <= cta_full_hi) ||
+                                  (kb >= warp_full_lo && kb + kKeys - 1 <= warp_full_hi)));
       bool has_tile_max = false;
       float tile_m = -INFINITY;
       for (int k = k_lo; k <= k_hi; ++k) {
@@ -542,7 +534,9 @@ __device__ __forceinline__ void UmmaFixOverflowedO(
           has_m = true;
         }
         const double p_d = (dot_d == m_d) ? 1.0 : exp((dot_d - m_d) * scale_d);
-        num += p_d * static_cast<double>(v_f);
+        // For admitted +-Inf V with verified p_fwd > 0, add +-Inf directly so FP64
+        // weight underflow on large raw score differences cannot reintroduce 0 * Inf = NaN.
+        num += isfinite(v_f) ? (p_d * static_cast<double>(v_f)) : static_cast<double>(v_f);
         den += p_d;
       }
       running_m = new_m;
@@ -1063,9 +1057,9 @@ __global__ void __launch_bounds__(kThreads) ForwardKernel(
 #pragma unroll
       for (int j = 0; j < 32; ++j) o[j] *= inv;
       if (!nan_row && lsum > 0.f) {
-        UmmaFixOverflowedO<Elem, 32, kBN, false>(o, p, b, hq, kvh, i, c, bd.lo, bd.hi, seg, qseg,
-                                                 kseg_b_epi, 0, 0x7fffffff, 0x7fffffff, -1, 0.f,
-                                                 sub);
+        UmmaFixOverflowedO<Elem, 32, kBN, false, true>(o, p, b, hq, kvh, i, c, bd.lo, bd.hi, seg,
+                                                       qseg, kseg_b_epi, 0, 0x7fffffff, 0x7fffffff,
+                                                       -1, 0.f, sub);
       }
       for (int j = 0; j < 32; ++j) {
         const int64_t col = c + j;
