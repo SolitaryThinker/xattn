@@ -373,6 +373,17 @@ __device__ __forceinline__ float ElemMaxFinite<__nv_bfloat16>() {
   return __int_as_float(0x7f7f0000);
 }
 
+template <typename E>
+__device__ __forceinline__ constexpr bool CanFinitePvOverflow();
+template <>
+__device__ __forceinline__ constexpr bool CanFinitePvOverflow<__half>() {
+  return false;
+}
+template <>
+__device__ __forceinline__ constexpr bool CanFinitePvOverflow<__nv_bfloat16>() {
+  return true;
+}
+
 // Compute (a - b) * scale_log2 without FP32 subtraction overflow on finite scores
 // (e.g. -2^127 - +2^127 = -2^128), without 0 * +Inf = NaN or Inf underflow when
 // scale_log2 overflows for finite scale (e.g. scale = 3*2^126), and without
@@ -543,6 +554,7 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
   // Sticky mask recording elements whose FP32 PV accumulator overflowed while every
   // admitted V seen so far was finite (so neither FTZ clear nor a later +-Inf V hides it).
   uint64_t ovf_acc[2] = {0ull, 0ull};
+  uint64_t nan_v_acc[2] = {0ull, 0ull};
   float row_max[2] = {-INFINITY, -INFINITY};
   float row_sum[2] = {0.f, 0.f};
 
@@ -757,12 +769,15 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
                   if (col < p.value_dim) {
                     const float v0 = T::Load(vrow, col);
                     if (!isfinite(v0)) {
+                      const bool v0_nan = isnan(v0);
                       if (ok0) {
                         nf_acc[0] |= 1ull << (2 * i);
+                        if (v0_nan) nan_v_acc[0] |= 1ull << (2 * i);
                         if (!full) acc[i][0] = fmaf(p0, v0, acc[i][0]);
                       }
                       if (ok1) {
                         nf_acc[1] |= 1ull << (2 * i);
+                        if (v0_nan) nan_v_acc[1] |= 1ull << (2 * i);
                         if (!full) acc[i][2] = fmaf(p1, v0, acc[i][2]);
                       }
                     }
@@ -770,12 +785,15 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
                   if (col + 1 < p.value_dim) {
                     const float v1 = T::Load(vrow, col + 1);
                     if (!isfinite(v1)) {
+                      const bool v1_nan = isnan(v1);
                       if (ok0) {
                         nf_acc[0] |= 1ull << (2 * i + 1);
+                        if (v1_nan) nan_v_acc[0] |= 1ull << (2 * i + 1);
                         if (!full) acc[i][1] = fmaf(p0, v1, acc[i][1]);
                       }
                       if (ok1) {
                         nf_acc[1] |= 1ull << (2 * i + 1);
+                        if (v1_nan) nan_v_acc[1] |= 1ull << (2 * i + 1);
                         if (!full) acc[i][3] = fmaf(p1, v1, acc[i][3]);
                       }
                     }
@@ -822,13 +840,17 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
       float x = acc[i][2 * h] * inverse, y = acc[i][2 * h + 1] * inverse;
       const bool nf0 = ((nf_acc[h] >> (2 * i)) & 1ull) != 0ull;
       const bool nf1 = ((nf_acc[h] >> (2 * i + 1)) & 1ull) != 0ull;
+      const bool nan_v0 = ((nan_v_acc[h] >> (2 * i)) & 1ull) != 0ull;
+      const bool nan_v1 = ((nan_v_acc[h] >> (2 * i + 1)) & 1ull) != 0ull;
       const bool ovf0 = ((ovf_acc[h] >> (2 * i)) & 1ull) != 0ull;
       const bool ovf1 = ((ovf_acc[h] >> (2 * i + 1)) & 1ull) != 0ull;
       const bool fix0 =
-          ovf0 || (!nf0 && (!isfinite(x) || fabsf(x) > max_e)) || (nf0 && isnan(x));
+          !nan_v0 && (ovf0 || (!nf0 && (!isfinite(x) || fabsf(x) > max_e)) ||
+                      (CanFinitePvOverflow<E>() && nf0 && isnan(x)));
       const bool fix1 =
-          (col + 1 < p.value_dim) &&
-          (ovf1 || (!nf1 && (!isfinite(y) || fabsf(y) > max_e)) || (nf1 && isnan(y)));
+          (col + 1 < p.value_dim) && !nan_v1 &&
+          (ovf1 || (!nf1 && (!isfinite(y) || fabsf(y) > max_e)) ||
+           (CanFinitePvOverflow<E>() && nf1 && isnan(y)));
       if (__builtin_expect(live && !nan_row && (fix0 || fix1), 0)) {
         const Bounds bd_h = h ? bound1 : bound0;
         const int64_t qseg_h = h ? seg1 : seg0;

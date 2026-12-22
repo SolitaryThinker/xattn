@@ -319,30 +319,48 @@ __device__ __forceinline__ float UmmaScaledDiff(float a, float b, float scale, f
   return (diff == -INFINITY && scale_log2 == 0.f) ? -INFINITY : (diff * scale_log2);
 }
 
-// Cold helper invoked only when alpha == 0.f and at least one output accumulator
-// in [col_base, col_base + 64) is +-Inf. Returns the subset of `inf_bits` whose
-// column had an admitted non-finite V operand in [prior_lo, prior_hi] (where
-// 0 * Inf = NaN must be preserved; otherwise finite P*V overflow * 0 = 0).
 template <class E>
-__device__ __forceinline__ uint64_t FindPriorNonFiniteVCols(
-    uint64_t inf_bits, const Params& p, int64_t b, int64_t kvh, int col_base,
-    int prior_lo, int prior_hi, bool seg, int64_t q_seg, const int64_t* kseg_b) {
+__device__ __forceinline__ constexpr bool UmmaCanFinitePvOverflow();
+template <>
+__device__ __forceinline__ constexpr bool UmmaCanFinitePvOverflow<__half>() {
+  return false;
+}
+template <>
+__device__ __forceinline__ constexpr bool UmmaCanFinitePvOverflow<__nv_bfloat16>() {
+  return true;
+}
+
+// Cold helper scanning visible V rows in [lo, hi] for columns in `cand_bits`.
+// Returns bitmask of columns with any non-finite V (`nf_cols`) and writes the
+// subset containing an explicit NaN (`*out_nan_cols`) in the same pass so
+// admitted V=NaN columns bypass scalar QK replay completely.
+template <class E>
+__device__ __forceinline__ uint64_t FindNonFiniteAndNaNVCols(
+    uint64_t cand_bits, const Params& p, int64_t b, int64_t kvh, int col_base,
+    int lo, int hi, bool seg, int64_t q_seg, const int64_t* kseg_b,
+    uint64_t* out_nan_cols) {
   uint64_t nf_cols = 0ull;
-  for (int k = prior_lo; k <= prior_hi && nf_cols != inf_bits; ++k) {
+  uint64_t nan_cols = 0ull;
+  for (int k = lo; k <= hi && nan_cols != cand_bits; ++k) {
     if (k < 0 || k >= p.total_length) continue;
     if (seg && kseg_b[k] != q_seg) continue;
     const E* const vrow = OrigVRowPtr<E>(p, b, kvh, k);
     if (vrow == nullptr) continue;
-    uint64_t rem = inf_bits & ~nf_cols;
+    uint64_t rem = cand_bits & ~nan_cols;
     while (rem != 0ull) {
       const int idx = __ffsll(static_cast<long long>(rem)) - 1;
       rem &= rem - 1;
       const int col = col_base + idx;
-      if (col < p.value_dim && !isfinite(ElemToFloat<E>(vrow[col]))) {
-        nf_cols |= 1ull << idx;
+      if (col < p.value_dim) {
+        const float vf = ElemToFloat<E>(vrow[col]);
+        if (!isfinite(vf)) {
+          nf_cols |= 1ull << idx;
+          if (isnan(vf)) nan_cols |= 1ull << idx;
+        }
       }
     }
   }
+  *out_nan_cols = nan_cols;
   return nf_cols;
 }
 
@@ -379,13 +397,18 @@ __device__ __forceinline__ float UmmaFastExp2(float x) {
 }
 
 // Cold FP64 recovery for finite PV accumulator overflow, store-range overflow, or
-// spurious NaN caused by finite PV overflow combining with an admitted non-finite V.
+// spurious NaN caused by BF16 finite PV overflow combining with an admitted +-Inf V.
 // Walks keys in the caller kernel's exact kKeys-aligned tile order (ascending or
-// descending), preserving forward's per-tile 0 * Inf = NaN and rescale-clear semantics.
+// descending), skips admitted V=NaN columns immediately, and matches the issuing
+// tile's exact level-0 (FMA vs split multiply-add) or subtract-before-scale exponent
+// arithmetic for admitted non-finite V zero-weight checks.
 template <class E, int kN, int kKeys = 64, bool kDescending = false>
 __device__ __forceinline__ void UmmaFixOverflowedO(
     float (&o)[kN], const Params& p, int64_t b, int64_t hq, int64_t kvh, int64_t row,
-    int col_base, int lo, int hi, bool seg, int64_t q_seg, const int64_t* kseg_b) {
+    int col_base, int lo, int hi, bool seg, int64_t q_seg, const int64_t* kseg_b,
+    int cta_full_lo = 0x7fffffff, int cta_full_hi = -1,
+    int warp_full_lo = 0x7fffffff, int warp_full_hi = -1,
+    float rescale_thr = 0.f, bool sub = false) {
   const float max_e = UmmaElemMaxFinite<E>();
   uint64_t nf_o = 0ull;
   uint64_t nan_o = 0ull;
@@ -397,9 +420,13 @@ __device__ __forceinline__ void UmmaFixOverflowedO(
     }
   }
   if (__builtin_expect(nf_o == 0ull, 1)) return;
-  const uint64_t nf_v =
-      FindPriorNonFiniteVCols<E>(nf_o, p, b, kvh, col_base, lo, hi, seg, q_seg, kseg_b);
-  uint64_t fix = (nf_o & ~nf_v) | (nf_v & nan_o);
+  uint64_t nan_v = 0ull;
+  const uint64_t nf_v = FindNonFiniteAndNaNVCols<E>(
+      nf_o, p, b, kvh, col_base, lo, hi, seg, q_seg, kseg_b, &nan_v);
+  uint64_t fix = nf_o & ~nf_v;
+  if constexpr (UmmaCanFinitePvOverflow<E>()) {
+    fix |= nf_v & ~nan_v & nan_o;
+  }
   if (fix == 0ull) return;
   const int lo_c = max(lo, 0);
   const int hi_c = min(hi, static_cast<int>(p.total_length) - 1);
@@ -411,13 +438,14 @@ __device__ __forceinline__ void UmmaFixOverflowedO(
   const int t_step = kDescending ? -1 : 1;
   const E* const qrow = static_cast<const E*>(p.q.ptr) + b * p.q.batch_stride +
                         hq * p.q.head_stride + row * p.q.row_stride;
+  const float sl2 = p.scale_log2;
   const double scale_d = static_cast<double>(p.scale);
   while (fix != 0ull) {
     const int idx = __ffsll(static_cast<long long>(fix)) - 1;
     fix &= fix - 1ull;
     const int col = col_base + idx;
     bool first_vis = true;
-    float running_max = -INFINITY;
+    float running_m = -INFINITY;
     bool has_nf_acc = false;
     bool forced_nan = false;
     bool has_m = false;
@@ -425,10 +453,14 @@ __device__ __forceinline__ void UmmaFixOverflowedO(
     double num = 0.0;
     double den = 0.0;
     for (int t = t_start; t != t_end && !forced_nan; t += t_step) {
-      const int k_lo = max(lo_c, t * kKeys);
-      const int k_hi = min(hi_c, t * kKeys + kKeys - 1);
+      const int kb = t * kKeys;
+      const int k_lo = max(lo_c, kb);
+      const int k_hi = min(hi_c, kb + kKeys - 1);
+      const bool tile_is_full =
+          !seg && ((kb >= cta_full_lo && kb + kKeys - 1 <= cta_full_hi) ||
+                   (kb >= warp_full_lo && kb + kKeys - 1 <= warp_full_hi));
       bool has_tile_max = false;
-      float tile_max = -INFINITY;
+      float tile_m = -INFINITY;
       for (int k = k_lo; k <= k_hi; ++k) {
         if (seg && kseg_b[k] != q_seg) continue;
         const E* const krow = OrigKRowPtr<E>(p, b, kvh, k);
@@ -450,14 +482,29 @@ __device__ __forceinline__ void UmmaFixOverflowedO(
           }
           continue;
         }
-        tile_max = has_tile_max ? fmaxf(tile_max, dot) : dot;
+        const float key_m = sub ? dot : __fmul_rn(dot, sl2);
+        if (key_m == -INFINITY) {
+          if (!isfinite(v_f)) {
+            forced_nan = true;
+            break;
+          }
+          continue;
+        }
+        tile_m = has_tile_max ? fmaxf(tile_m, key_m) : key_m;
         has_tile_max = true;
       }
       if (forced_nan || !has_tile_max) continue;
-      const float new_max = first_vis ? tile_max : fmaxf(running_max, tile_max);
-      const float corr_fp32 =
-          first_vis ? 0.f
-                    : UmmaFastExp2(UmmaScaledDiff(running_max, new_max, p.scale, p.scale_log2));
+      float new_m;
+      float corr_fp32;
+      if (sub) {
+        new_m = first_vis ? tile_m : fmaxf(running_m, tile_m);
+        corr_fp32 = first_vis ? 1.f
+                              : UmmaFastExp2(UmmaScaledDiff(running_m, new_m, p.scale, sl2));
+      } else {
+        const bool need = !first_vis && (tile_m > running_m + rescale_thr);
+        new_m = (first_vis || need) ? tile_m : running_m;
+        corr_fp32 = need ? UmmaFastExp2(running_m - tile_m) : 1.f;
+      }
       if (!first_vis && has_nf_acc && corr_fp32 == 0.f) {
         forced_nan = true;
         break;
@@ -474,8 +521,10 @@ __device__ __forceinline__ void UmmaFixOverflowedO(
         if (dot == -INFINITY) continue;
         const float v_f = ElemToFloat<E>(vrow[col]);
         if (!isfinite(v_f)) {
-          const float p_fwd = UmmaElemRound<E>(
-              UmmaFastExp2(UmmaScaledDiff(dot, new_max, p.scale, p.scale_log2)));
+          const float y = sub ? UmmaScaledDiff(dot, new_m, p.scale, sl2)
+                              : (tile_is_full ? fmaf(dot, sl2, -new_m)
+                                              : (__fmul_rn(dot, sl2) - new_m));
+          const float p_fwd = UmmaElemRound<E>(UmmaFastExp2(y));
           if (p_fwd == 0.f) {
             forced_nan = true;
             break;
@@ -496,7 +545,7 @@ __device__ __forceinline__ void UmmaFixOverflowedO(
         num += p_d * static_cast<double>(v_f);
         den += p_d;
       }
-      running_max = new_max;
+      running_m = new_m;
       first_vis = false;
     }
     const float val = forced_nan ? __int_as_float(0x7fc00000)
@@ -1015,7 +1064,8 @@ __global__ void __launch_bounds__(kThreads) ForwardKernel(
       for (int j = 0; j < 32; ++j) o[j] *= inv;
       if (!nan_row && lsum > 0.f) {
         UmmaFixOverflowedO<Elem, 32, kBN, false>(o, p, b, hq, kvh, i, c, bd.lo, bd.hi, seg, qseg,
-                                                 kseg_b_epi);
+                                                 kseg_b_epi, 0, 0x7fffffff, 0x7fffffff, -1, 0.f,
+                                                 sub);
       }
       for (int j = 0; j < 32; ++j) {
         const int64_t col = c + j;

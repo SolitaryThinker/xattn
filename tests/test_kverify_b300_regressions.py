@@ -683,6 +683,38 @@ def test_flash_sca_umma_baseline_parity_and_r128_bwd_edges(monkeypatch):
             f"UMMA ({hq_u}/{hkv_u}) row 32 V[0]=-Inf + V[16,32]=2^127 gave {out_u[0, 32, :, 0]}"
         )
 
+    # 2b. Level-0 UMMA replay must preserve required 0 * Inf = NaN when full-tile FMA flushes
+    #     the lower key's packed probability to 0 while raw subtraction would stay positive:
+    #     - FP16: M=3*2^24, scores M+8 & M-8, scale=1.5*ln(2) (FMA=-28 -> half 0, diff=-24 -> 2^-24)
+    #     - BF16: M=3*2^26, scores M+32 & M-48, scale=1.5*ln(2) (FMA=-136 -> ftz 0, diff=-120 -> 2^-120)
+    qf16 = torch.zeros((1, 128, 4, 128), dtype=torch.float16, device=device)
+    kf16 = torch.zeros((1, 128, 4, 128), dtype=torch.float16, device=device)
+    vf16 = torch.zeros((1, 128, 4, 128), dtype=torch.float16, device=device)
+    qf16[:, :, :, 0:3] = 4096.0
+    qf16[:, :, :, 16] = 1.0
+    kf16[:, :64, :, 0:3] = 4096.0
+    kf16[:, 0, :, 16] = 8.0
+    kf16[:, 1:64, :, 16] = -8.0
+    vf16[:, 1, :, 0] = float("inf")
+    out_f16 = xattn.flash_sca(qf16, kf16, vf16, chunk_size=128, scale=1.5 * math.log(2.0))
+    assert torch.isnan(out_f16[0, 127, :, 0]).all(), (
+        f"FP16 level-0 full-tile FMA 0*Inf overwrote NaN: {out_f16[0, 127, :, 0]}"
+    )
+
+    qbf = torch.zeros((1, 128, 4, 128), dtype=torch.bfloat16, device=device)
+    kbf = torch.zeros((1, 128, 4, 128), dtype=torch.bfloat16, device=device)
+    vbf = torch.zeros((1, 128, 4, 128), dtype=torch.bfloat16, device=device)
+    qbf[:, :, :, 0] = 1.0
+    qbf[:, :, :, 16] = 1.0
+    kbf[:, :64, :, 0] = 3.0 * (2.0**26)
+    kbf[:, 0, :, 16] = 32.0
+    kbf[:, 1:64, :, 16] = -48.0
+    vbf[:, 1, :, 0] = float("inf")
+    out_bf = xattn.flash_sca(qbf, kbf, vbf, chunk_size=128, scale=1.5 * math.log(2.0))
+    assert torch.isnan(out_bf[0, 127, :, 0]).all(), (
+        f"BF16 level-0 full-tile FMA 0*Inf overwrote NaN: {out_bf[0, 127, :, 0]}"
+    )
+
     # 3. Persistent forward + R128/generic backward on sole row 0 with score=2^32, scale=0.9 -> dV[0]=1.
     for bwd_arm in (None, "generic"):
         if bwd_arm is None:

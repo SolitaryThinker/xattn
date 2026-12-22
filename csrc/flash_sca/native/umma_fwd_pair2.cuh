@@ -1092,6 +1092,8 @@ __global__ void __launch_bounds__(32 * 6, 2)
       // ------------------------------------------------------------ epilogue (stages into sv)
       const bool nan_row = live && (isnan(lsum) || isnan(m_used));
       const float inv = nan_row ? __int_as_float(0x7fc00000) : (lsum > 0.f ? 1.f / lsum : 0.f);
+      const int warp_full_lo = WarpMax(live ? bd.lo : 0x7fffffff);
+      const int warp_full_hi = WarpMin(live ? bd.hi : -1);
       const bool tile_in_range = static_cast<int64_t>(ti.qt) * kPipeRows < p.q_length;
       if (ti.n == 0) have_prev = true;
       wait_prev_pv();
@@ -1119,7 +1121,9 @@ __global__ void __launch_bounds__(32 * 6, 2)
             }
             if (!nan_row && lsum > 0.f) {
               UmmaFixOverflowedO<E, 64, Pl::kKeys, true>(o, p, ti.b, hq, ti.kvh, i, s * 64, bd.lo,
-                                                         bd.hi, false, 0, nullptr);
+                                                         bd.hi, false, 0, nullptr, ti.max_lo,
+                                                         ti.min_hi, warp_full_lo, warp_full_hi,
+                                                         rescale_thr, false);
             }
             if (vec_v) {
 #pragma unroll
