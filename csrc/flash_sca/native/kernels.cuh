@@ -377,6 +377,47 @@ __device__ __forceinline__ float ScaledDiff(float a, float b, float scale_log2) 
   return (diff == -INFINITY && scale_log2 == 0.f) ? -INFINITY : (diff * scale_log2);
 }
 
+// Cold FP64 fallback for a single (row, col) output element whose FP32 PV
+// accumulator overflowed despite every admitted V in that column being finite.
+template <typename E>
+__device__ __forceinline__ float RecomputeOverflowedElemF64(
+    const Params& p, int64_t b, int64_t hq, int64_t hk, int64_t row, int col,
+    Bounds bd, bool segments, int64_t qseg, const int64_t* kseg) {
+  using T = Traits<E>;
+  const E* const qrow = reinterpret_cast<const E*>(p.q.ptr) + b * p.q.batch_stride +
+                        hq * p.q.head_stride + row * p.q.row_stride;
+  const double scale_d = static_cast<double>(p.scale);
+  bool has_m = false;
+  double m_d = 0.0;
+  double num = 0.0;
+  double den = 0.0;
+  for (int64_t j = bd.lo; j <= bd.hi; ++j) {
+    if (j < 0 || j >= p.total_length) continue;
+    if (segments && kseg[j] != qseg) continue;
+    const E* const krow = KeyRow<E>(p, p.prev_k, p.k, b, j, hk);
+    const E* const vrow = KeyRow<E>(p, p.prev_v, p.v, b, j, hk);
+    if (krow == nullptr || vrow == nullptr) continue;
+    double dot_d = 0.0;
+    for (int d = 0; d < p.qk_dim; ++d) {
+      dot_d += static_cast<double>(T::Load(qrow, d)) * static_cast<double>(T::Load(krow, d));
+    }
+    if (dot_d == -INFINITY) continue;
+    if (!has_m || ((scale_d >= 0.0) ? (dot_d > m_d) : (dot_d < m_d))) {
+      if (has_m) {
+        const double corr = exp((m_d - dot_d) * scale_d);
+        num *= corr;
+        den *= corr;
+      }
+      m_d = dot_d;
+      has_m = true;
+    }
+    const double p_d = exp((dot_d - m_d) * scale_d);
+    num += p_d * static_cast<double>(T::Load(vrow, col));
+    den += p_d;
+  }
+  return den > 0.0 ? static_cast<float>(num / den) : 0.f;
+}
+
 template <typename E, int kD, int kDv, bool kSubtractBeforeScale>
 __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
     ForwardKernel(const Params p) {
@@ -550,17 +591,16 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
         // normal scales never compute (-Inf) * 0 = NaN or drop finite tiles prematurely.
         const float correction = first_vis ? 0.f : FastExp2(ScaledDiff(row_max[h], m_use, p.scale_log2));
         row_max[h] = m;
-        const float m_scaled = m_use * p.scale_log2;
         float sum = 0.f;
 #pragma unroll
         for (int nb = 0; nb < kBN / 8; ++nb) {
 #pragma unroll
           for (int e = 0; e < 2; ++e) {
             const float x = s[nb][2 * h + e];
-            const float y = (x == -INFINITY)
-                                ? 0.f
-                                : (kSubtractBeforeScale ? FastExp2(ScaledDiff(x, m_use, p.scale_log2))
-                                                        : FastExp2(fmaf(x, p.scale_log2, -m_scaled)));
+            // Center before scaling on both precision modes so large |m_use| never loses its
+            // sole/max key to m_use * scale_log2 rounding mismatch (e.g. -3*2^31 * log2(e)).
+            const float y =
+                (x == -INFINITY) ? 0.f : FastExp2(ScaledDiff(x, m_use, p.scale_log2));
             s[nb][2 * h + e] = y;
             sum += y;
           }
@@ -682,7 +722,23 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
     for (int i = 0; i < kDv / 8; ++i) {
       const int col = i * 8 + 2 * t4;
       if (col >= p.value_dim) continue;
-      const float x = acc[i][2 * h] * inverse, y = acc[i][2 * h + 1] * inverse;
+      float x = acc[i][2 * h] * inverse, y = acc[i][2 * h + 1] * inverse;
+      const bool nf0 = ((nf_acc[h] >> (2 * i)) & 1ull) != 0ull;
+      const bool nf1 = ((nf_acc[h] >> (2 * i + 1)) & 1ull) != 0ull;
+      if (__builtin_expect(live && !nan_row &&
+                               ((!isfinite(acc[i][2 * h]) && !nf0) ||
+                                (col + 1 < p.value_dim && !isfinite(acc[i][2 * h + 1]) && !nf1)),
+                           0)) {
+        const Bounds bd_h = h ? bound1 : bound0;
+        const int64_t qseg_h = h ? seg1 : seg0;
+        if (!isfinite(acc[i][2 * h]) && !nf0) {
+          x = RecomputeOverflowedElemF64<E>(p, b, hq, hk, row, col, bd_h, segments, qseg_h, kseg);
+        }
+        if (col + 1 < p.value_dim && !isfinite(acc[i][2 * h + 1]) && !nf1) {
+          y = RecomputeOverflowedElemF64<E>(p, b, hq, hk, row, col + 1, bd_h, segments, qseg_h,
+                                            kseg);
+        }
+      }
       *reinterpret_cast<uint32_t*>(reinterpret_cast<E*>(p.y) + out_row + col) = T::Pack(x, y);
       if (p.y_state != nullptr) *reinterpret_cast<float2*>(p.y_state + out_row + col) = make_float2(x, y);
     }
@@ -977,10 +1033,24 @@ DeltaVectorKernel(const E* __restrict__ dy_ptr, const E* __restrict__ sv_ptr,
   }
 }
 
-__device__ __forceinline__ float LseLog2(float lse) {
-  // +/-Inf marks a row without admitted keys (P == 0); preserve NaN so admitted score NaNs
-  // propagate through backward instead of being laundered into zero gradients.
-  return isnan(lse) ? lse : (isfinite(lse) ? lse * kLog2e : INFINITY);
+// Reconstruct P = exp(score * scale - lse_nat) from raw natural-log LSE so:
+// - +/-Inf input LSE always maps to P == 0 while NaN LSE propagates;
+// - large finite natural LSEs (e.g. 3*2^126) do not prematurely overflow to Inf during base-2 scaling;
+// - score == -Inf on finite-LSE rows never evaluates (-Inf) * 0 = NaN on tiny scales.
+__device__ __forceinline__ float BwdProb(float score, float scale, float lse_nat) {
+  if (isinf(lse_nat)) return 0.f;
+  if (isnan(lse_nat)) return lse_nat;
+  if (score == -INFINITY) return 0.f;
+  const float diff = fmaf(score, scale, -lse_nat);
+  if (__builtin_expect(isfinite(diff), 1)) {
+    return FastExp2(diff * kLog2e);
+  }
+  if (isfinite(score)) {
+    const double diff_d =
+        static_cast<double>(score) * static_cast<double>(scale) - static_cast<double>(lse_nat);
+    return FastExp2(static_cast<float>(diff_d * 1.44269504088896340736));
+  }
+  return FastExp2(diff * kLog2e);
 }
 
 template <int kD, int kDv>
@@ -1027,8 +1097,8 @@ __global__ void __launch_bounds__(DqConfig<kD, kDv>::kThreads, 1) DqKernel(const
   const int64_t seg1 = segments && row1 < p.q_length ? p.q_segment[b * p.q_length + row1] : 0;
   const int64_t* kseg = segments ? p.k_segment + b * p.total_length : nullptr;
   const int64_t stat0 = (b * p.query_heads + hq) * p.q_length + row0;
-  const float lse2[2] = {row0 < p.q_length ? LseLog2(p.lse_in[stat0]) : INFINITY,
-                         row1 < p.q_length ? LseLog2(p.lse_in[stat0 + 8]) : INFINITY};
+  const float lse_nat[2] = {row0 < p.q_length ? p.lse_in[stat0] : INFINITY,
+                            row1 < p.q_length ? p.lse_in[stat0 + 8] : INFINITY};
   const float delta[2] = {row0 < p.q_length ? p.delta[stat0] : 0.f,
                           row1 < p.q_length ? p.delta[stat0 + 8] : 0.f};
 
@@ -1137,12 +1207,8 @@ __global__ void __launch_bounds__(DqConfig<kD, kDv>::kThreads, 1) DqKernel(const
               if (ok0) vis0 |= 1u << k_local;
               if (ok1) vis1 |= 1u << k_local;
             }
-            const float p0 = (ok0 && !isinf(lse2[0]))
-                                 ? FastExp2(fmaf(s[nb][e], p.scale_log2, -lse2[0]))
-                                 : 0.f;
-            const float p1 = (ok1 && !isinf(lse2[1]))
-                                 ? FastExp2(fmaf(s[nb][2 + e], p.scale_log2, -lse2[1]))
-                                 : 0.f;
+            const float p0 = ok0 ? BwdProb(s[nb][e], p.scale, lse_nat[0]) : 0.f;
+            const float p1 = ok1 ? BwdProb(s[nb][2 + e], p.scale, lse_nat[1]) : 0.f;
             s[nb][e] = ok0 ? p0 * (dp[nb][e] - delta[0]) : 0.f;
             s[nb][2 + e] = ok1 ? p1 * (dp[nb][2 + e] - delta[1]) : 0.f;
           }
@@ -1478,7 +1544,7 @@ __global__ void __launch_bounds__(DkdvConfig<kD, kDv>::kThreads, 1) DkdvKernel(c
       const int64_t stat = (b * p.query_heads + hq) * p.q_length + i;
       rLo[stage * kBM + r] = bound.lo;
       rHi[stage * kBM + r] = bound.hi;
-      rLse[stage * kBM + r] = valid ? LseLog2(p.lse_in[stat]) : INFINITY;
+      rLse[stage * kBM + r] = valid ? p.lse_in[stat] : INFINITY;
       rDelta[stage * kBM + r] = valid ? p.delta[stat] : 0.f;
       rSeg[stage * kBM + r] = segments && valid ? p.q_segment[b * p.q_length + i] : 0;
     }
@@ -1524,7 +1590,7 @@ __global__ void __launch_bounds__(DkdvConfig<kD, kDv>::kThreads, 1) DkdvKernel(c
     E* tG = sG + stage * kBM * kDv;
     const int32_t* lo = rLo + stage * kBM;
     const int32_t* hi = rHi + stage * kBM;
-    const float* lse2 = rLse + stage * kBM;
+    const float* lse_nat = rLse + stage * kBM;
     const float* dl = rDelta + stage * kBM;
     const int64_t* qseg = rSeg + stage * kBM;
     const TileRange range = ReadTileRange(p, b, m0 / kTileRows, 1);
@@ -1580,9 +1646,7 @@ __global__ void __launch_bounds__(DkdvConfig<kD, kDv>::kThreads, 1) DkdvKernel(c
           if (!full) {
             ok = key >= lo[q] && key <= hi[q] && (!segments || key_seg == qseg[q]);
           }
-          const float pr = (ok && !isinf(lse2[q]))
-                               ? FastExp2(fmaf(st[nb][2 * h + e], p.scale_log2, -lse2[q]))
-                               : 0.f;
+          const float pr = ok ? BwdProb(st[nb][2 * h + e], p.scale, lse_nat[q]) : 0.f;
           pv[e] = pr;
           dsv[e] = ok ? pr * (dpt[nb][2 * h + e] - dl[q]) : 0.f;
         }
@@ -1865,7 +1929,7 @@ __global__ void __launch_bounds__(DkdvRegConfig<kD, kDv>::kThreads, 1) DkdvRegKe
       const int64_t stat = (b * p.query_heads + hq) * p.q_length + i;
       rLo[stage * kBM + r] = bound.lo;
       rHi[stage * kBM + r] = bound.hi;
-      rLse[stage * kBM + r] = valid ? LseLog2(p.lse_in[stat]) : INFINITY;
+      rLse[stage * kBM + r] = valid ? p.lse_in[stat] : INFINITY;
       rDelta[stage * kBM + r] = valid ? p.delta[stat] : 0.f;
       rSeg[stage * kBM + r] = segments && valid ? p.q_segment[b * p.q_length + i] : 0;
     }
@@ -1911,7 +1975,7 @@ __global__ void __launch_bounds__(DkdvRegConfig<kD, kDv>::kThreads, 1) DkdvRegKe
     E* tG = sG + stage * kBM * kDv;
     const int32_t* lo = rLo + stage * kBM;
     const int32_t* hi = rHi + stage * kBM;
-    const float* lse2 = rLse + stage * kBM;
+    const float* lse_nat = rLse + stage * kBM;
     const float* dl = rDelta + stage * kBM;
     const int64_t* qseg = rSeg + stage * kBM;
     const TileRange range = ReadTileRange(p, b, m0 / kTileRows, 1);
@@ -1973,12 +2037,8 @@ __global__ void __launch_bounds__(DkdvRegConfig<kD, kDv>::kThreads, 1) DkdvRegKe
             ok0 = key0 >= lo[q] && key0 <= hi[q] && (!segments || kseg0 == qseg[q]);
             ok1 = key1 >= lo[q] && key1 <= hi[q] && (!segments || kseg1 == qseg[q]);
           }
-          const float p0 = (ok0 && !isinf(lse2[q]))
-                               ? FastExp2(fmaf(st[nb][e], p.scale_log2, -lse2[q]))
-                               : 0.f;
-          const float p1 = (ok1 && !isinf(lse2[q]))
-                               ? FastExp2(fmaf(st[nb][2 + e], p.scale_log2, -lse2[q]))
-                               : 0.f;
+          const float p0 = ok0 ? BwdProb(st[nb][e], p.scale, lse_nat[q]) : 0.f;
+          const float p1 = ok1 ? BwdProb(st[nb][2 + e], p.scale, lse_nat[q]) : 0.f;
           st[nb][e] = p0;
           st[nb][2 + e] = p1;
           dpt[nb][e] = ok0 ? p0 * (dpt[nb][e] - dl[q]) : 0.f;

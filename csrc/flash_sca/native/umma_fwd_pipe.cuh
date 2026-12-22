@@ -1520,16 +1520,24 @@ __global__ void __launch_bounds__(
             for (int i = 0; i < 4; ++i) chunks[(chunk0 + i) ^ swz] = z;
             continue;
           }
+          const float2 inv2 = make_float2(inv, inv);
+#pragma unroll
+          for (int x = 0; x < 16; ++x) {
+            const float2 m2 = Fmul2(make_float2(o[2 * x], o[2 * x + 1]), inv2);
+            o[2 * x] = m2.x;
+            o[2 * x + 1] = m2.y;
+          }
+          if (!nan_row && lsum > 0.f) {
+            UmmaFixOverflowedO<E, 32>(o, p, b, hq, kvh, i, cc, bd.lo, bd.hi, seg, qseg, kplane);
+          }
           if (vec) {
             union {
               uint4 u4[4];
               uint32_t w[16];
             } pk;
-            const float2 inv2 = make_float2(inv, inv);
 #pragma unroll
             for (int x = 0; x < 16; ++x) {
-              const float2 m2 = Fmul2(make_float2(o[2 * x], o[2 * x + 1]), inv2);
-              pk.w[x] = PackOf<E>::Pack2(m2.x, m2.y);
+              pk.w[x] = PackOf<E>::Pack2(o[2 * x], o[2 * x + 1]);
             }
 #pragma unroll
             for (int i = 0; i < 4; ++i) chunks[(chunk0 + i) ^ swz] = pk.u4[i];
@@ -1539,7 +1547,7 @@ __global__ void __launch_bounds__(
               const int ccx = cc + x;
               if (ccx >= p.value_dim) break;
               const int col = ccx & 63;
-              slabrow[(((col >> 3) ^ swz) << 3) | (col & 7)] = PackOf<E>::From(o[x] * inv);
+              slabrow[(((col >> 3) ^ swz) << 3) | (col & 7)] = PackOf<E>::From(o[x]);
             }
           }
         }
@@ -1574,16 +1582,24 @@ __global__ void __launch_bounds__(
           Ld32(lane_base | (tbase + Pl::kOCol + ocol0 + c), o);
           if (yrow != nullptr) {
             const int cc = ocol0 + c;
+            const float2 inv2 = make_float2(inv, inv);
+#pragma unroll
+            for (int x = 0; x < 16; ++x) {
+              const float2 m2 = Fmul2(make_float2(o[2 * x], o[2 * x + 1]), inv2);
+              o[2 * x] = m2.x;
+              o[2 * x + 1] = m2.y;
+            }
+            if (!nan_row && lsum > 0.f) {
+              UmmaFixOverflowedO<E, 32>(o, p, b, hq, kvh, i, cc, bd.lo, bd.hi, seg, qseg, kplane);
+            }
             if (vec_d) {
               union {
                 uint4 u4[4];
                 uint32_t w[16];
               } pk;
-              const float2 inv2 = make_float2(inv, inv);
 #pragma unroll
               for (int x = 0; x < 16; ++x) {
-                const float2 m2 = Fmul2(make_float2(o[2 * x], o[2 * x + 1]), inv2);
-                pk.w[x] = PackOf<E>::Pack2(m2.x, m2.y);
+                pk.w[x] = PackOf<E>::Pack2(o[2 * x], o[2 * x + 1]);
               }
               uint4* const dst = reinterpret_cast<uint4*>(yrow + cc);
               dst[0] = pk.u4[0];
@@ -1593,7 +1609,7 @@ __global__ void __launch_bounds__(
             } else {
               for (int x = 0; x < 32; ++x) {
                 if (cc + x >= p.value_dim) break;
-                yrow[cc + x] = PackOf<E>::From(o[x] * inv);
+                yrow[cc + x] = PackOf<E>::From(o[x]);
               }
             }
           }
@@ -2393,29 +2409,40 @@ __global__ void __launch_bounds__(32 * 6, 2)
             const uint4 z = make_uint4(0u, 0u, 0u, 0u);
 #pragma unroll
             for (int k = 0; k < 8; ++k) chunks[k ^ swz] = z;
-          } else if (vec_v) {
+          } else {
             const float2 inv2 = make_float2(inv, inv);
 #pragma unroll
-            for (int half = 0; half < 2; ++half) {
-              union {
-                uint4 u4[4];
-                uint32_t w[16];
-              } pk;
-              const int base_x = half * 32;
-#pragma unroll
-              for (int x = 0; x < 16; ++x) {
-                const float2 m2 = Fmul2(make_float2(o[base_x + 2 * x], o[base_x + 2 * x + 1]), inv2);
-                pk.w[x] = PackOf<E>::Pack2(m2.x, m2.y);
-              }
-#pragma unroll
-              for (int k = 0; k < 4; ++k) chunks[(half * 4 + k) ^ swz] = pk.u4[k];
+            for (int x = 0; x < 32; ++x) {
+              const float2 m2 = Fmul2(make_float2(o[2 * x], o[2 * x + 1]), inv2);
+              o[2 * x] = m2.x;
+              o[2 * x + 1] = m2.y;
             }
-          } else {
+            if (!nan_row && lsum > 0.f) {
+              UmmaFixOverflowedO<E, 64>(o, p, ti.b, ti.hq, ti.kvh, i, s * 64, bd.lo, bd.hi, false,
+                                        0, nullptr);
+            }
+            if (vec_v) {
 #pragma unroll
-            for (int x = 0; x < 64; ++x) {
-              const int ccx = s * 64 + x;
-              if (ccx >= p.value_dim) break;
-              slabrow[(((x >> 3) ^ swz) << 3) | (x & 7)] = PackOf<E>::From(o[x] * inv);
+              for (int half = 0; half < 2; ++half) {
+                union {
+                  uint4 u4[4];
+                  uint32_t w[16];
+                } pk;
+                const int base_x = half * 32;
+#pragma unroll
+                for (int x = 0; x < 16; ++x) {
+                  pk.w[x] = PackOf<E>::Pack2(o[base_x + 2 * x], o[base_x + 2 * x + 1]);
+                }
+#pragma unroll
+                for (int k = 0; k < 4; ++k) chunks[(half * 4 + k) ^ swz] = pk.u4[k];
+              }
+            } else {
+#pragma unroll
+              for (int x = 0; x < 64; ++x) {
+                const int ccx = s * 64 + x;
+                if (ccx >= p.value_dim) break;
+                slabrow[(((x >> 3) ^ swz) << 3) | (x & 7)] = PackOf<E>::From(o[x]);
+              }
             }
           }
         }

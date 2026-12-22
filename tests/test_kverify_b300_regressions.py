@@ -278,6 +278,28 @@ def test_flash_sca_finite_pv_overflow_then_alpha_zero_recovers(
             msg=f"Finite PV overflow turned into NaN on alpha==0 (high_on_second={high_on_second})",
         )
 
+    # Also test finite PV overflow surviving a positive correction (exp(-1)):
+    # 64 (or 128) scores of 0 followed by score 1, all V = 2^127 -> exact output is 2^127.
+    q_pos = torch.zeros((1, length, hq, dim), dtype=torch.bfloat16, device=device)
+    k_pos = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device)
+    v_pos = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device)
+    q_pos[:, :, :, 0] = 1.0
+    k_pos[:, length - 1, :, 0] = 1.0
+    v_pos[:, :, :, 0] = 2.0**127
+    bos_pos = _make_bos_mask(1, [length], device)
+    out_pos = xattn.flash_sca(
+        q_pos, k_pos, v_pos, chunk_size=128, scale=1.0, bos_mask=bos_pos, high_precision_level=high_prec
+    )
+    assert torch.isfinite(out_pos[0, length - 1, :, 0]).all(), (
+        "Finite PV overflow with positive correction stayed Inf"
+    )
+    torch.testing.assert_close(
+        out_pos[0, length - 1, :, 0].float(),
+        torch.full((hq,), 2.0**127, device=device),
+        atol=0.0,
+        rtol=2e-2,
+    )
+
 
 @pytest.mark.parametrize("high_prec", [0, 1])
 def test_flash_sca_generic_first_vis_and_score_diff_overflow(monkeypatch, high_prec):
@@ -323,6 +345,43 @@ def test_flash_sca_generic_first_vis_and_score_diff_overflow(monkeypatch, high_p
         rtol=2e-2,
     )
 
+    # 3. Single admitted key with large negative score (-3 * 2^31) and scale=1 must keep unit weight
+    #    (not lose its sole key to m_use * log2(e) rounding cancellation).
+    q3 = torch.zeros((1, 1, hq, dim), dtype=torch.bfloat16, device=device)
+    k3 = torch.zeros((1, 1, hkv, dim), dtype=torch.bfloat16, device=device)
+    v3 = torch.zeros((1, 1, hkv, dim), dtype=torch.bfloat16, device=device)
+    q3[:, :, :, 0] = 1.0
+    k3[:, :, :, 0] = -3.0 * (2.0**31)
+    v3[:, :, :, 0] = 1.0
+    out3, lse3 = xattn.flash_sca_fwd(q3, k3, v3, 128, 1.0, high_precision_level=high_prec)
+    torch.testing.assert_close(
+        out3[0, 0, :, 0].float(),
+        torch.ones(hq, device=device),
+        atol=1e-3,
+        rtol=1e-3,
+    )
+    torch.testing.assert_close(
+        lse3[0, :, 0].float(),
+        torch.full((hq,), -3.0 * (2.0**31), device=device),
+        atol=0.0,
+        rtol=1e-5,
+    )
+
+    # 4. Finite PV overflow surviving positive correction exp(-1) on L=65 generic row 64:
+    #    64 scores of 0 then score 1, all V = 2^127 -> exact output 2^127.
+    k4 = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device)
+    v4 = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device)
+    k4[:, 64, :, 0] = 1.0
+    v4[:, :, :, 0] = 2.0**127
+    out4 = xattn.flash_sca(q, k4, v4, chunk_size=128, scale=1.0, high_precision_level=high_prec)
+    assert torch.isfinite(out4[0, 64, :, 0]).all()
+    torch.testing.assert_close(
+        out4[0, 64, :, 0].float(),
+        torch.full((hq,), 2.0**127, device=device),
+        atol=0.0,
+        rtol=2e-2,
+    )
+
 
 def test_flash_sca_generic_bwd_inf_lse_zero_probability(monkeypatch):
     """Generic backward must force P=0 on +-Inf LSE even when score=-Inf and scale=1e-100 (scale_log2==0)."""
@@ -342,6 +401,44 @@ def test_flash_sca_generic_bwd_inf_lse_zero_probability(monkeypatch):
         out.backward(dy)
         assert not torch.isnan(v.grad).any(), f"dim={dim}: generic bwd turned -Inf LSE into NaN dV"
         assert (v.grad == 0).all(), f"dim={dim}: expected exact zero dV for -Inf LSE"
+
+        # 2. Large finite natural LSE (3*2^126) whose base-2 conversion overflows FP32 to +Inf
+        #    must NOT trigger the infinity sentinel: sole key must receive P=1 and dV=2 (G=2 heads).
+        qf = torch.zeros((1, 1, 4, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+        kf = torch.zeros((1, 1, 2, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+        vf = torch.ones((1, 1, 2, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+        with torch.no_grad():
+            qf[:, :, :, 0] = 1.0
+            kf[:, :, :, 0] = 3.0 * (2.0**126)
+        out_f = xattn.flash_sca(qf, kf, vf, chunk_size=128, scale=1.0, deterministic=True)
+        out_f.backward(dy)
+        torch.testing.assert_close(
+            vf.grad.float(),
+            torch.full_like(vf, 2.0).float(),
+            atol=1e-2,
+            rtol=1e-2,
+            msg=f"dim={dim}: finite natural LSE 3*2^126 falsely triggered Inf sentinel",
+        )
+
+        # 3. Mixed finite/-Inf row at tiny scale (1e-100 -> scale_log2=0): causal row 1 sees
+        #    [0, -Inf] so key 1 has P=0 and must NOT produce NaN dV via fmaf(-Inf, 0, 0).
+        qm = torch.zeros((1, 2, 4, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+        km = torch.zeros((1, 2, 2, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+        vm = torch.ones((1, 2, 2, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+        dym = torch.ones((1, 2, 4, dim), dtype=torch.bfloat16, device=device)
+        with torch.no_grad():
+            qm[:, :, :, 0] = 1.0
+            km[:, 1, :, 0] = float("-inf")
+        out_m = xattn.flash_sca(qm, km, vm, chunk_size=128, scale=1e-100, deterministic=True)
+        out_m.backward(dym)
+        assert torch.isfinite(vm.grad).all(), f"dim={dim}: mixed finite/-Inf row at scale=1e-100 produced NaN dV"
+        torch.testing.assert_close(
+            vm.grad[0, 1].float(),
+            torch.zeros((2, dim), device=device),
+            atol=0.0,
+            rtol=0.0,
+            msg=f"dim={dim}: key 1 with score -Inf must have exact zero dV",
+        )
 
 
 def test_softdelta_default_stream_backward_join():
@@ -376,6 +473,7 @@ def test_softdelta_default_stream_backward_join():
         return dq_copy, dk_read_copy
 
     s_nondefault = torch.cuda.Stream()
+    s_nondefault.wait_stream(torch.cuda.current_stream())
     ref_dq, ref_dkr = run_once(s_nondefault)
     torch.cuda.synchronize()
     for _ in range(10):

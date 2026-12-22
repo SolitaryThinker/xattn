@@ -1130,30 +1130,40 @@ __global__ void __launch_bounds__(32 * 6, 2)
             const uint4 z = make_uint4(0u, 0u, 0u, 0u);
 #pragma unroll
             for (int k = 0; k < 8; ++k) chunks[k ^ swz] = z;
-          } else if (vec_v) {
+          } else {
             const float2 inv2 = make_float2(inv, inv);
 #pragma unroll
-            for (int half = 0; half < 2; ++half) {
-              union {
-                uint4 u4[4];
-                uint32_t w[16];
-              } pkk;
-              const int base_x = half * 32;
-#pragma unroll
-              for (int x = 0; x < 16; ++x) {
-                const float2 m2 =
-                    Fmul2(make_float2(o[base_x + 2 * x], o[base_x + 2 * x + 1]), inv2);
-                pkk.w[x] = PackOf<E>::Pack2(m2.x, m2.y);
-              }
-#pragma unroll
-              for (int k = 0; k < 4; ++k) chunks[(half * 4 + k) ^ swz] = pkk.u4[k];
+            for (int x = 0; x < 32; ++x) {
+              const float2 m2 = Fmul2(make_float2(o[2 * x], o[2 * x + 1]), inv2);
+              o[2 * x] = m2.x;
+              o[2 * x + 1] = m2.y;
             }
-          } else {
+            if (!nan_row && lsum > 0.f) {
+              UmmaFixOverflowedO<E, 64>(o, p, ti.b, hq, ti.kvh, i, s * 64, bd.lo, bd.hi, false, 0,
+                                        nullptr);
+            }
+            if (vec_v) {
 #pragma unroll
-            for (int x = 0; x < 64; ++x) {
-              const int ccx = s * 64 + x;
-              if (ccx >= p.value_dim) break;
-              slabrow[(((x >> 3) ^ swz) << 3) | (x & 7)] = PackOf<E>::From(o[x] * inv);
+              for (int half = 0; half < 2; ++half) {
+                union {
+                  uint4 u4[4];
+                  uint32_t w[16];
+                } pkk;
+                const int base_x = half * 32;
+#pragma unroll
+                for (int x = 0; x < 16; ++x) {
+                  pkk.w[x] = PackOf<E>::Pack2(o[base_x + 2 * x], o[base_x + 2 * x + 1]);
+                }
+#pragma unroll
+                for (int k = 0; k < 4; ++k) chunks[(half * 4 + k) ^ swz] = pkk.u4[k];
+              }
+            } else {
+#pragma unroll
+              for (int x = 0; x < 64; ++x) {
+                const int ccx = s * 64 + x;
+                if (ccx >= p.value_dim) break;
+                slabrow[(((x >> 3) ^ swz) << 3) | (x & 7)] = PackOf<E>::From(o[x]);
+              }
             }
           }
         }

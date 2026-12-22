@@ -333,6 +333,81 @@ __device__ __forceinline__ uint64_t FindPriorNonFiniteVCols(
   return nf_cols;
 }
 
+template <class Elem>
+__device__ __forceinline__ const Elem* OrigKRowPtr(const Params& p, int64_t b, int64_t kvh,
+                                                   int64_t key_idx) {
+  if (key_idx < 0 || key_idx >= p.total_length) return nullptr;
+  if (p.prev_length > 0 && key_idx < p.prev_length) {
+    const Operand& op = p.prev_k;
+    return static_cast<const Elem*>(op.ptr) + b * op.batch_stride + key_idx * op.row_stride +
+           kvh * op.head_stride;
+  }
+  const Operand& op = p.k;
+  const int64_t cur_k = key_idx - p.prev_length;
+  return static_cast<const Elem*>(op.ptr) + b * op.batch_stride + cur_k * op.row_stride +
+         kvh * op.head_stride;
+}
+
+// Cold FP64 recovery for finite PV accumulator overflow (surviving either zero
+// or positive rescale corrections) on normalized epilogue elements o[0..kN-1].
+template <class E, int kN>
+__device__ __forceinline__ void UmmaFixOverflowedO(
+    float (&o)[kN], const Params& p, int64_t b, int64_t hq, int64_t kvh, int64_t row,
+    int col_base, int lo, int hi, bool seg, int64_t q_seg, const int64_t* kseg_b) {
+  uint64_t nf_o = 0ull;
+#pragma unroll
+  for (int x = 0; x < kN; ++x) {
+    if (col_base + x < p.value_dim && !isfinite(o[x])) nf_o |= 1ull << x;
+  }
+  if (__builtin_expect(nf_o == 0ull, 1)) return;
+  const uint64_t nf_v =
+      FindPriorNonFiniteVCols<E>(nf_o, p, b, kvh, col_base, lo, hi, seg, q_seg, kseg_b);
+  uint64_t fix = nf_o & ~nf_v;
+  if (fix == 0ull) return;
+  const E* const qrow = static_cast<const E*>(p.q.ptr) + b * p.q.batch_stride +
+                        hq * p.q.head_stride + row * p.q.row_stride;
+  const double scale_d = static_cast<double>(p.scale);
+  while (fix != 0ull) {
+    const int idx = __ffsll(static_cast<long long>(fix)) - 1;
+    fix &= fix - 1ull;
+    const int col = col_base + idx;
+    bool has_m = false;
+    double m_d = 0.0;
+    double num = 0.0;
+    double den = 0.0;
+    for (int k = lo; k <= hi; ++k) {
+      if (k < 0 || k >= p.total_length) continue;
+      if (seg && kseg_b[k] != q_seg) continue;
+      const E* const krow = OrigKRowPtr<E>(p, b, kvh, k);
+      const E* const vrow = OrigVRowPtr<E>(p, b, kvh, k);
+      if (krow == nullptr || vrow == nullptr) continue;
+      double dot_d = 0.0;
+      for (int d = 0; d < p.qk_dim; ++d) {
+        dot_d += static_cast<double>(ElemToFloat<E>(qrow[d])) *
+                 static_cast<double>(ElemToFloat<E>(krow[d]));
+      }
+      if (dot_d == -INFINITY) continue;
+      if (!has_m || ((scale_d >= 0.0) ? (dot_d > m_d) : (dot_d < m_d))) {
+        if (has_m) {
+          const double corr = exp((m_d - dot_d) * scale_d);
+          num *= corr;
+          den *= corr;
+        }
+        m_d = dot_d;
+        has_m = true;
+      }
+      const double p_d = exp((dot_d - m_d) * scale_d);
+      num += p_d * static_cast<double>(ElemToFloat<E>(vrow[col]));
+      den += p_d;
+    }
+    const float val = den > 0.0 ? static_cast<float>(num / den) : 0.f;
+#pragma unroll
+    for (int z = 0; z < kN; ++z) {
+      if (z == idx) o[z] = val;
+    }
+  }
+}
+
 __device__ __forceinline__ int WarpMin(int v) {
   for (int o = 16; o; o >>= 1) v = min(v, __shfl_xor_sync(0xffffffffu, v, o));
   return v;
@@ -846,15 +921,21 @@ __global__ void __launch_bounds__(kThreads) ForwardKernel(
   float* srow = (row_ok && p.y_state != nullptr)
                     ? p.y_state + ((b * p.q_length + i) * p.query_heads + hq) * p.value_dim
                     : nullptr;
+  const int64_t* const kseg_b_epi = seg ? (p.k_segment + b * nt_total) : nullptr;
   for (int c = 0; c < kDv; c += 32) {
     float o[32];
     TmemLoad32(lane_base | (tbase + Plan::kOCol + c), o);
     TmemWaitLd();
     if (row_ok) {
+#pragma unroll
+      for (int j = 0; j < 32; ++j) o[j] *= inv;
+      if (!nan_row && lsum > 0.f) {
+        UmmaFixOverflowedO<Elem, 32>(o, p, b, hq, kvh, i, c, bd.lo, bd.hi, seg, qseg, kseg_b_epi);
+      }
       for (int j = 0; j < 32; ++j) {
         const int64_t col = c + j;
         if (col >= p.value_dim) break;
-        const float v = o[j] * inv;
+        const float v = o[j];
         yrow[col] = ElemTraits<Elem>::From(v);
         if (srow != nullptr) srow[col] = v;
       }
