@@ -1130,9 +1130,12 @@ std::tuple<at::Tensor, at::Tensor> Forward(
         umma_call.launch.maps.fwd_ljf_order = fwd_ljf_ptr;
         if (fwd_cnt_ptr != nullptr) {
           umma_call.launch.maps.fwd_counter = fwd_cnt_ptr;
-        } else {
-          // Give every persistent forward invocation its own zeroed counter word so overlapping
-          // streams never contend on a shared device global counter.
+        } else if (QkBucket(p.qk_dim) == 128 && ValueBucket(p.value_dim) == 128 && !p.strict &&
+                   p.q_segment == nullptr && p.scale_log2 > 0.f &&
+                   (p.row_lo == nullptr || use_tile128_meta)) {
+          // Give every persistent-eligible forward invocation its own zeroed counter word so
+          // overlapping streams never contend on a shared counter (and avoid allocating/zeroing
+          // for non-persistent kPipe configurations that never read fwd_counter).
           fwd_cnt_buf = EmptyCuda({1}, at::kInt, q.device());
           C10_CUDA_CHECK(cudaMemsetAsync(fwd_cnt_buf.data_ptr(), 0, sizeof(unsigned int), stream));
           umma_call.launch.maps.fwd_counter =

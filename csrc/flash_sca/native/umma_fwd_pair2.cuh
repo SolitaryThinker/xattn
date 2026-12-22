@@ -50,11 +50,11 @@ __device__ __forceinline__ uint32_t Mapa(uint32_t addr, uint32_t rank) {
   return r;
 }
 __device__ __forceinline__ void ArriveCluster(uint32_t cluster_addr) {
-  // Default semantics (CUTLASS ClusterBarrier::arrive(cta_id)): .release.cluster would also wait
-  // for the thread's in-flight global loads (w03, M86); TMEM hand-offs are ordered by
-  // tcgen05.wait + fence::before_thread_sync. Measured: the .release.cluster form made the
-  // kernel 2.05x slower (J224: bbq_mean_fwd 2.65 -> 1.29 ms).
-  asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" ::"r"(cluster_addr) : "memory");
+  // Explicit cluster-scoped relaxed arrival for TMEM / barrier-only cross-CTA handoffs:
+  // satisfies PTX cluster-scope composition with tcgen05 fences without .release.cluster's
+  // global-load drain stall (measured 2.05x slower when .release.cluster was used everywhere).
+  asm volatile("mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%0];" ::"r"(cluster_addr)
+               : "memory");
 }
 // Release form, for the tile ring: the peer reads what st.shared::cluster wrote before it.
 __device__ __forceinline__ void ArriveClusterRelease(uint32_t cluster_addr) {
@@ -1011,20 +1011,42 @@ __global__ void __launch_bounds__(32 * 6, 2)
         if (any_need) {
           const float a = need ? alpha : 1.f;
           const bool clear = need && alpha == 0.f;
+          const int prior_lo = max(bd.lo, kb + Pl::kKeys);
+          const int prior_hi = min(bd.hi, (ti.t1 + 1) * Pl::kKeys - 1);
 #pragma unroll 1
           for (int c = 0; c < kOCols; c += 64) {
             float o[64];
             Ld64(lane_base | (tbase + Pl::kOCol + c), o);
             uint32_t w0[32], w1[32];
             const float2 a2 = make_float2(a, a);
+            uint64_t inf_bits = 0ull;
 #pragma unroll
             for (int x = 0; x < 16; ++x) {
               const float2 p0 = Fmul2(make_float2(o[2 * x], o[2 * x + 1]), a2);
               const float2 p1 = Fmul2(make_float2(o[32 + 2 * x], o[32 + 2 * x + 1]), a2);
+              if (clear) {
+                if (isinf(o[2 * x])) inf_bits |= 1ull << (2 * x);
+                if (isinf(o[2 * x + 1])) inf_bits |= 1ull << (2 * x + 1);
+                if (isinf(o[32 + 2 * x])) inf_bits |= 1ull << (32 + 2 * x);
+                if (isinf(o[32 + 2 * x + 1])) inf_bits |= 1ull << (32 + 2 * x + 1);
+              }
               w0[2 * x] = __float_as_uint((clear && isfinite(o[2 * x])) ? 0.f : p0.x);
               w0[2 * x + 1] = __float_as_uint((clear && isfinite(o[2 * x + 1])) ? 0.f : p0.y);
               w1[2 * x] = __float_as_uint((clear && isfinite(o[32 + 2 * x])) ? 0.f : p1.x);
-              w1[2 * x + 1] = __float_as_uint((clear && isfinite(o[32 + 2 * x + 1])) ? 0.f : p1.y);
+              w1[2 * x + 1] =
+                  __float_as_uint((clear && isfinite(o[32 + 2 * x + 1])) ? 0.f : p1.y);
+            }
+            if (__builtin_expect(inf_bits != 0ull, 0)) {
+              const uint64_t nf_cols = FindPriorNonFiniteVCols<E>(
+                  inf_bits, p, ti.b, ti.kvh, c, prior_lo, prior_hi, false, 0, nullptr);
+              const uint64_t zero_cols = inf_bits & ~nf_cols;
+              if (zero_cols != 0ull) {
+#pragma unroll
+                for (int z = 0; z < 32; ++z) {
+                  if (zero_cols & (1ull << z)) w0[z] = 0u;
+                  if (zero_cols & (1ull << (32 + z))) w1[z] = 0u;
+                }
+              }
             }
             TmemStore32(lane_base | (tbase + Pl::kOCol + c), w0);
             TmemStore32(lane_base | (tbase + Pl::kOCol + c + 32), w1);

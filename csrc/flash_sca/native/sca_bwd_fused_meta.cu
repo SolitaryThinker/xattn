@@ -5,6 +5,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <climits>
+#include <cstring>
 
 namespace xattn::ops::flash_sca_native::umma {
 namespace {
@@ -272,8 +273,10 @@ __global__ void __launch_bounds__(256) H36ScanTileAndChoose(Params p, FusedCohor
   const int64_t tile_hq_base = (int64_t(b) * s.nqt + qt) * Hq;
   if (sm_any_live == 0u) {
     for (int hq = t; hq < Hq; hq += 256) s.h36_do_nf[tile_hq_base + hq] = 0;
-    uint32_t* shift_u32 = reinterpret_cast<uint32_t*>(s.h36_shifts + tile_hq_base * 128);
-    for (int i = t; i < Hq * 32; i += 256) shift_u32[i] = 0u;
+    const uint32_t zero_u32 = 0u;
+    for (int i = t; i < Hq * 32; i += 256) {
+      std::memcpy(s.h36_shifts + tile_hq_base * 128 + i * 4, &zero_u32, sizeof(zero_u32));
+    }
     return;
   }
 
@@ -562,8 +565,13 @@ __global__ void __launch_bounds__(256) H36ScanTileAndChoose(Params p, FusedCohor
       for (int w = t; w < count_h * 32; w += 256) {
         const int lh = w >> 5;
         const int c4 = w & 31;
-        reinterpret_cast<uint32_t*>(s.h36_shifts + (tile_hq_base + h0 + lh) * 128)[c4] =
-            reinterpret_cast<const uint32_t*>(sm_sh[lh])[c4];
+        const int base_r = c4 << 2;
+        const uint32_t packed =
+            static_cast<uint32_t>(static_cast<uint8_t>(sm_sh[lh][base_r + 0])) |
+            (static_cast<uint32_t>(static_cast<uint8_t>(sm_sh[lh][base_r + 1])) << 8) |
+            (static_cast<uint32_t>(static_cast<uint8_t>(sm_sh[lh][base_r + 2])) << 16) |
+            (static_cast<uint32_t>(static_cast<uint8_t>(sm_sh[lh][base_r + 3])) << 24);
+        std::memcpy(s.h36_shifts + (tile_hq_base + h0 + lh) * 128 + base_r, &packed, sizeof(packed));
       }
       __syncthreads();
     }
@@ -728,7 +736,9 @@ bool Valid(const Params& p, const FusedCohortScratch& s) {
       p.batch > 0 && p.batch <= 65535 &&
       p.q_length > 0 && p.q_length <= INT_MAX &&
       p.total_length > 0 && p.total_length <= INT_MAX &&
-      p.group > 0 && p.group <= 65535 && p.kv_heads > 0 &&
+      p.group > 0 && p.group <= 65535 &&
+      p.kv_heads > 0 && p.query_heads > 0 &&
+      p.kv_heads <= INT_MAX / p.group &&
       p.query_heads == p.group * p.kv_heads &&
       p.row_lo && p.row_hi && !p.q_segment && !p.k_segment &&
       s.nqt == (p.q_length + 127) / 128 &&
@@ -979,12 +989,15 @@ __global__ void FinalizeAoS4(Params p, FusedCohortScratch s, int b, int hk) {
 bool H36MetaValid(const Params& p, const FusedCohortScratch& s) {
   return p.element == Element::kBFloat16 && p.qk_dim == 128 && p.value_dim == 128 &&
          p.batch > 0 && p.batch <= 65535 &&
-         p.group > 0 && p.group <= 64 && p.kv_heads > 0 &&
-         p.query_heads == p.group * p.kv_heads && p.query_heads <= 256 &&
-         p.q_length > 0 && p.k_length > 0 && p.prev_length >= 0 &&
-         p.q_length <= INT_MAX && p.total_length <= INT_MAX &&
-         (p.q_length % 128) == 0 && (p.k_length % 128) == 0 && (p.prev_length % 128) == 0 &&
-         p.total_length == p.prev_length + p.k_length &&
+         p.group > 0 && p.group <= 64 &&
+         p.kv_heads > 0 && p.kv_heads <= 256 &&
+         p.query_heads > 0 && p.query_heads <= 256 &&
+         p.query_heads == p.group * p.kv_heads &&
+         p.q_length > 0 && p.q_length <= INT_MAX && (p.q_length % 128) == 0 &&
+         p.total_length > 0 && p.total_length <= INT_MAX && (p.total_length % 128) == 0 &&
+         p.k_length > 0 && p.k_length <= p.total_length && (p.k_length % 128) == 0 &&
+         p.prev_length >= 0 && p.prev_length <= p.total_length && (p.prev_length % 128) == 0 &&
+         p.prev_length == p.total_length - p.k_length &&
          s.nqt == p.q_length / 128 && s.nkt == p.total_length / 128 &&
          s.nqt > 0 && s.nkt > 0;
 }

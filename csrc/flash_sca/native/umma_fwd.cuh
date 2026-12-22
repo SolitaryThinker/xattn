@@ -291,6 +291,48 @@ __device__ __forceinline__ bool WarpScanSanitizeV(unsigned char* sv_stage, int l
   return any_sanitized;
 }
 
+// Compute (a - b) * scale_log2 without FP32 subtraction overflow on finite scores
+// and without (-Inf) * 0 = NaN on tiny scales.
+__device__ __forceinline__ float UmmaScaledDiff(float a, float b, float scale_log2) {
+  if (a == -INFINITY) return -INFINITY;
+  const float diff = a - b;
+  if (__builtin_expect(isfinite(diff), 1)) {
+    return diff * scale_log2;
+  }
+  if (isfinite(a) && isfinite(b)) {
+    return static_cast<float>((static_cast<double>(a) - static_cast<double>(b)) *
+                              static_cast<double>(scale_log2));
+  }
+  return (diff == -INFINITY && scale_log2 == 0.f) ? -INFINITY : (diff * scale_log2);
+}
+
+// Cold helper invoked only when alpha == 0.f and at least one output accumulator
+// in [col_base, col_base + 64) is +-Inf. Returns the subset of `inf_bits` whose
+// column had an admitted non-finite V operand in [prior_lo, prior_hi] (where
+// 0 * Inf = NaN must be preserved; otherwise finite P*V overflow * 0 = 0).
+template <class E>
+__device__ __forceinline__ uint64_t FindPriorNonFiniteVCols(
+    uint64_t inf_bits, const Params& p, int64_t b, int64_t kvh, int col_base,
+    int prior_lo, int prior_hi, bool seg, int64_t q_seg, const int64_t* kseg_b) {
+  uint64_t nf_cols = 0ull;
+  for (int k = prior_lo; k <= prior_hi && nf_cols != inf_bits; ++k) {
+    if (k < 0 || k >= p.total_length) continue;
+    if (seg && kseg_b[k] != q_seg) continue;
+    const E* const vrow = OrigVRowPtr<E>(p, b, kvh, k);
+    if (vrow == nullptr) continue;
+    uint64_t rem = inf_bits & ~nf_cols;
+    while (rem != 0ull) {
+      const int idx = __ffsll(static_cast<long long>(rem)) - 1;
+      rem &= rem - 1;
+      const int col = col_base + idx;
+      if (col < p.value_dim && !isfinite(ElemToFloat<E>(vrow[col]))) {
+        nf_cols |= 1ull << idx;
+      }
+    }
+  }
+  return nf_cols;
+}
+
 __device__ __forceinline__ int WarpMin(int v) {
   for (int o = 16; o; o >>= 1) v = min(v, __shfl_xor_sync(0xffffffffu, v, o));
   return v;
@@ -628,7 +670,7 @@ __global__ void __launch_bounds__(kThreads) ForwardKernel(
     if (tmax > -INFINITY) {
       if (sub) {
         const float mr = fmaxf(m2, tmax);
-        alpha = (m2 == -INFINITY) ? 0.f : exp2f(sl2 * (m2 - mr));
+        alpha = (m2 == -INFINITY) ? 0.f : exp2f(UmmaScaledDiff(m2, mr, sl2));
         m2 = mr;
       } else {
         const float mn = fmaxf(m2, tmax);
@@ -653,15 +695,33 @@ __global__ void __launch_bounds__(kThreads) ForwardKernel(
     if (__any_sync(0xffffffffu, need_rescale)) {
       const float a = need_rescale ? alpha : 1.f;
       const bool clear = need_rescale && alpha == 0.f;
+      const int prior_lo = max(bd.lo, t0 * kBN);
+      const int prior_hi = min(bd.hi, static_cast<int>(kb) - 1);
+      const int64_t* const kseg_b = seg ? (p.k_segment + b * nt_total) : nullptr;
       for (int c = 0; c < kDv; c += 32) {
         float o[32];
         TmemLoad32(lane_base | (tbase + Plan::kOCol + c), o);
         TmemWaitLd();
-#pragma unroll
-        for (int j = 0; j < 32; ++j) o[j] = (clear && isfinite(o[j])) ? 0.f : o[j] * a;
         uint32_t ow[32];
+        uint32_t inf_bits = 0u;
 #pragma unroll
-        for (int j = 0; j < 32; ++j) ow[j] = __float_as_uint(o[j]);
+        for (int j = 0; j < 32; ++j) {
+          const float old = o[j];
+          if (clear && isinf(old)) inf_bits |= 1u << j;
+          ow[j] = __float_as_uint((clear && isfinite(old)) ? 0.f : old * a);
+        }
+        if (__builtin_expect(inf_bits != 0u, 0)) {
+          const uint64_t nf_cols = FindPriorNonFiniteVCols<Elem>(
+              static_cast<uint64_t>(inf_bits), p, b, kvh, c, prior_lo, prior_hi,
+              seg, qseg, kseg_b);
+          const uint32_t zero_cols = inf_bits & ~static_cast<uint32_t>(nf_cols);
+          if (zero_cols != 0u) {
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+              if (zero_cols & (1u << j)) ow[j] = 0u;
+            }
+          }
+        }
         TmemStore32(lane_base | (tbase + Plan::kOCol + c), ow);
       }
     }
@@ -674,10 +734,10 @@ __global__ void __launch_bounds__(kThreads) ForwardKernel(
       for (int c = 0; c < kBN; c += 2) {
         float e0 = 0.f, e1 = 0.f;
         if (live && s[c] != -INFINITY) {
-          e0 = sub ? exp2f(sl2 * (s[c] - m2)) : exp2f(s[c] * sl2 - m2);
+          e0 = sub ? exp2f(UmmaScaledDiff(s[c], m2, sl2)) : exp2f(s[c] * sl2 - m2);
         }
         if (live && s[c + 1] != -INFINITY) {
-          e1 = sub ? exp2f(sl2 * (s[c + 1] - m2)) : exp2f(s[c + 1] * sl2 - m2);
+          e1 = sub ? exp2f(UmmaScaledDiff(s[c + 1], m2, sl2)) : exp2f(s[c + 1] * sl2 - m2);
         }
         tsum += e0 + e1;
         pv[c >> 1] = ElemTraits<Elem>::Pack2(e0, e1);

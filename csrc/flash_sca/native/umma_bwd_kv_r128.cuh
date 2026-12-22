@@ -177,10 +177,10 @@ __device__ __forceinline__ void PStageFullInPlace(float (&pe)[pt::kBlock], const
         pt::FmaX2(make_float2(pe[4 * q + 0], pe[4 * q + 1]), sc, make_float2(NL.x, NL.y));
     const float2 x1 =
         pt::FmaX2(make_float2(pe[4 * q + 2], pe[4 * q + 3]), sc, make_float2(NL.z, NL.w));
-    pe[4 * q + 0] = kvpipe::KvExp2(x0.x);
-    pe[4 * q + 1] = kvpipe::KvExp2(x0.y);
-    pe[4 * q + 2] = kvpipe::KvExp2(x1.x);
-    pe[4 * q + 3] = kvpipe::KvExp2(x1.y);
+    pe[4 * q + 0] = isinf(NL.x) ? 0.f : kvpipe::KvExp2(x0.x);
+    pe[4 * q + 1] = isinf(NL.y) ? 0.f : kvpipe::KvExp2(x0.y);
+    pe[4 * q + 2] = isinf(NL.z) ? 0.f : kvpipe::KvExp2(x1.x);
+    pe[4 * q + 3] = isinf(NL.w) ? 0.f : kvpipe::KvExp2(x1.y);
     out_p[2 * q] = kvpipe::PackPair<E>(pe[4 * q + 0], pe[4 * q + 1]);
     out_p[2 * q + 1] = kvpipe::PackPair<E>(pe[4 * q + 2], pe[4 * q + 3]);
   }
@@ -199,10 +199,10 @@ __device__ __forceinline__ void PStageVmInPlace(float (&pe)[pt::kBlock], const f
         pt::FmaX2(make_float2(pe[base + 0], pe[base + 1]), sc, make_float2(NL.x, NL.y));
     const float2 x1 =
         pt::FmaX2(make_float2(pe[base + 2], pe[base + 3]), sc, make_float2(NL.z, NL.w));
-    pe[base + 0] = ((vm >> (base + 0)) & 1u) ? kvpipe::KvExp2(x0.x) : 0.f;
-    pe[base + 1] = ((vm >> (base + 1)) & 1u) ? kvpipe::KvExp2(x0.y) : 0.f;
-    pe[base + 2] = ((vm >> (base + 2)) & 1u) ? kvpipe::KvExp2(x1.x) : 0.f;
-    pe[base + 3] = ((vm >> (base + 3)) & 1u) ? kvpipe::KvExp2(x1.y) : 0.f;
+    pe[base + 0] = (((vm >> (base + 0)) & 1u) && !isinf(NL.x)) ? kvpipe::KvExp2(x0.x) : 0.f;
+    pe[base + 1] = (((vm >> (base + 1)) & 1u) && !isinf(NL.y)) ? kvpipe::KvExp2(x0.y) : 0.f;
+    pe[base + 2] = (((vm >> (base + 2)) & 1u) && !isinf(NL.z)) ? kvpipe::KvExp2(x1.x) : 0.f;
+    pe[base + 3] = (((vm >> (base + 3)) & 1u) && !isinf(NL.w)) ? kvpipe::KvExp2(x1.y) : 0.f;
     out_p[2 * q] = kvpipe::PackPair<E>(pe[base + 0], pe[base + 1]);
     out_p[2 * q + 1] = kvpipe::PackPair<E>(pe[base + 2], pe[base + 3]);
   }

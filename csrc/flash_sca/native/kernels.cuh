@@ -362,6 +362,21 @@ struct ForwardConfig {
   static constexpr int kOrderBytes = (kOrderTiles + kOrderBuckets) * 4 + 16;
 };
 
+// Compute (a - b) * scale_log2 without FP32 subtraction overflow on finite scores
+// (e.g. -2^127 - +2^127 = -2^128) and without (-Inf) * 0 = NaN on tiny scales.
+__device__ __forceinline__ float ScaledDiff(float a, float b, float scale_log2) {
+  if (a == -INFINITY) return -INFINITY;
+  const float diff = a - b;
+  if (__builtin_expect(isfinite(diff), 1)) {
+    return diff * scale_log2;
+  }
+  if (isfinite(a) && isfinite(b)) {
+    return static_cast<float>((static_cast<double>(a) - static_cast<double>(b)) *
+                              static_cast<double>(scale_log2));
+  }
+  return (diff == -INFINITY && scale_log2 == 0.f) ? -INFINITY : (diff * scale_log2);
+}
+
 template <typename E, int kD, int kDv, bool kSubtractBeforeScale>
 __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
     ForwardKernel(const Params p) {
@@ -414,6 +429,11 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
   float acc[kDv / 8][4];
 #pragma unroll
   for (int i = 0; i < kDv / 8; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
+  // Per-accumulator-element mask recording whether an admitted non-finite V operand has
+  // contributed to acc[i][2*h + e], distinguishing admitted +-Inf (0*Inf = NaN) from
+  // purely finite PV accumulator overflow (finite * 0 = 0).
+  static_assert(kDv <= 256, "nf_acc bitmask covers up to 256 value dims");
+  uint64_t nf_acc[2] = {0ull, 0ull};
   float row_max[2] = {-INFINITY, -INFINITY};
   float row_sum[2] = {0.f, 0.f};
 
@@ -443,14 +463,14 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
       const int stage = (n - n_begin) & 1;
       const int j0 = n * kBN;
       const bool full = !segments && j0 >= range.max_lo && j0 + kBN - 1 <= range.min_hi;
-      if (!full && threadIdx.x == 0) sV_nf_mask = 0ull;
+      if (threadIdx.x == 0) sV_nf_mask = 0ull;
       if (n < n_end) load_kv(n + 1, stage ^ 1);
       CopyAsyncCommit();
       CopyAsyncWait<1>();
       __syncthreads();
       const E* tK = sK + stage * kBN * kD;
       E* tV = sV + stage * kBN * kDv;
-      if (!full) {
+      {
         constexpr int kVChunks = kDv / 8;
         for (int index = threadIdx.x; index < kBN * kVChunks; index += kThreads) {
           const int r = index / kVChunks;
@@ -460,7 +480,7 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
           const uint32_t nf = NonFiniteMask2Generic<E>(v.x) | NonFiniteMask2Generic<E>(v.y) |
                               NonFiniteMask2Generic<E>(v.z) | NonFiniteMask2Generic<E>(v.w);
           if (nf != 0u) {
-            *ptr = SanitizeNonFiniteU4Generic<E>(v);
+            if (!full) *ptr = SanitizeNonFiniteU4Generic<E>(v);
             atomicOr(&sV_nf_mask, 1ull << r);
           }
         }
@@ -526,9 +546,9 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
         m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
         m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
         const float m_use = m == -INFINITY ? 0.f : m;
-        // Guard first_vis explicitly so scale_log2 == 0.f (e.g. tiny double scale narrowed to 0)
-        // never evaluates (-Inf) * 0 = NaN.
-        const float correction = first_vis ? 0.f : FastExp2((row_max[h] - m_use) * p.scale_log2);
+        // Guard first_vis and finite-score subtraction overflow so scale_log2 == 0.f or tiny
+        // normal scales never compute (-Inf) * 0 = NaN or drop finite tiles prematurely.
+        const float correction = first_vis ? 0.f : FastExp2(ScaledDiff(row_max[h], m_use, p.scale_log2));
         row_max[h] = m;
         const float m_scaled = m_use * p.scale_log2;
         float sum = 0.f;
@@ -539,7 +559,7 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
             const float x = s[nb][2 * h + e];
             const float y = (x == -INFINITY)
                                 ? 0.f
-                                : (kSubtractBeforeScale ? FastExp2((x - m_use) * p.scale_log2)
+                                : (kSubtractBeforeScale ? FastExp2(ScaledDiff(x, m_use, p.scale_log2))
                                                         : FastExp2(fmaf(x, p.scale_log2, -m_scaled)));
             s[nb][2 * h + e] = y;
             sum += y;
@@ -549,10 +569,12 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
         const bool clear = (correction == 0.f);
 #pragma unroll
         for (int i = 0; i < kDv / 8; ++i) {
-          acc[i][2 * h] = (clear && (first_vis || isfinite(acc[i][2 * h])))
+          const bool nf0 = ((nf_acc[h] >> (2 * i)) & 1ull) != 0ull;
+          const bool nf1 = ((nf_acc[h] >> (2 * i + 1)) & 1ull) != 0ull;
+          acc[i][2 * h] = (clear && !nf0 && !isnan(acc[i][2 * h]))
                               ? 0.f
                               : acc[i][2 * h] * correction;
-          acc[i][2 * h + 1] = (clear && (first_vis || isfinite(acc[i][2 * h + 1])))
+          acc[i][2 * h + 1] = (clear && !nf1 && !isnan(acc[i][2 * h + 1]))
                                   ? 0.f
                                   : acc[i][2 * h + 1] * correction;
         }
@@ -576,30 +598,33 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
           T::Mma(acc[2 * nv + 1], a, bf[2], bf[3]);
         }
       }
-      if (!full) {
+      {
         const uint64_t nfm = static_cast<uint64_t>(sV_nf_mask);
         if (nfm != 0ull) {
           uint64_t m = nfm;
           while (m != 0ull) {
             const int k = __ffsll(static_cast<long long>(m)) - 1;
             m &= m - 1ull;
-            const int nb = k >> 3;
-            const int e = k & 1;
-            const int src_lane = g * 4 + ((k >> 1) & 3);
-            float s0_val = 0.f, s1_val = 0.f;
+            float p0 = 0.f, p1 = 0.f;
+            if (!full) {
+              const int nb = k >> 3;
+              const int e = k & 1;
+              const int src_lane = g * 4 + ((k >> 1) & 3);
+              float s0_val = 0.f, s1_val = 0.f;
 #pragma unroll
-            for (int bi = 0; bi < kBN / 8; ++bi) {
-              if (bi == nb) {
-                s0_val = e ? s[bi][1] : s[bi][0];
-                s1_val = e ? s[bi][3] : s[bi][2];
+              for (int bi = 0; bi < kBN / 8; ++bi) {
+                if (bi == nb) {
+                  s0_val = e ? s[bi][1] : s[bi][0];
+                  s1_val = e ? s[bi][3] : s[bi][2];
+                }
               }
+              // Replay the exact rounded operand dtype consumed by T::Mma so FP16 underflow matches
+              // MMA semantics (e.g. 0 * Inf = NaN rather than positive_fp32 * Inf = +Inf).
+              p0 = T::Round(__shfl_sync(0xffffffffu, s0_val, src_lane));
+              p1 = T::Round(__shfl_sync(0xffffffffu, s1_val, src_lane));
             }
-            // Replay the exact rounded operand dtype consumed by T::Mma so FP16 underflow matches
-            // MMA semantics (e.g. 0 * Inf = NaN rather than positive_fp32 * Inf = +Inf).
-            const float p0 = T::Round(__shfl_sync(0xffffffffu, s0_val, src_lane));
-            const float p1 = T::Round(__shfl_sync(0xffffffffu, s1_val, src_lane));
-            const bool ok0 = ((vis_mask[0] >> k) & 1ull) != 0ull;
-            const bool ok1 = ((vis_mask[1] >> k) & 1ull) != 0ull;
+            const bool ok0 = full ? (row0 < p.q_length) : (((vis_mask[0] >> k) & 1ull) != 0ull);
+            const bool ok1 = full ? (row1 < p.q_length) : (((vis_mask[1] >> k) & 1ull) != 0ull);
             if (ok0 || ok1) {
               const E* const vrow = KeyRow<E>(p, p.prev_v, p.v, b, int64_t(j0) + k, hk);
               if (vrow != nullptr) {
@@ -608,15 +633,27 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
                   if (col < p.value_dim) {
                     const float v0 = T::Load(vrow, col);
                     if (!isfinite(v0)) {
-                      if (ok0) acc[i][0] = fmaf(p0, v0, acc[i][0]);
-                      if (ok1) acc[i][2] = fmaf(p1, v0, acc[i][2]);
+                      if (ok0) {
+                        nf_acc[0] |= 1ull << (2 * i);
+                        if (!full) acc[i][0] = fmaf(p0, v0, acc[i][0]);
+                      }
+                      if (ok1) {
+                        nf_acc[1] |= 1ull << (2 * i);
+                        if (!full) acc[i][2] = fmaf(p1, v0, acc[i][2]);
+                      }
                     }
                   }
                   if (col + 1 < p.value_dim) {
                     const float v1 = T::Load(vrow, col + 1);
                     if (!isfinite(v1)) {
-                      if (ok0) acc[i][1] = fmaf(p0, v1, acc[i][1]);
-                      if (ok1) acc[i][3] = fmaf(p1, v1, acc[i][3]);
+                      if (ok0) {
+                        nf_acc[0] |= 1ull << (2 * i + 1);
+                        if (!full) acc[i][1] = fmaf(p0, v1, acc[i][1]);
+                      }
+                      if (ok1) {
+                        nf_acc[1] |= 1ull << (2 * i + 1);
+                        if (!full) acc[i][3] = fmaf(p1, v1, acc[i][3]);
+                      }
                     }
                   }
                 }
@@ -1100,8 +1137,12 @@ __global__ void __launch_bounds__(DqConfig<kD, kDv>::kThreads, 1) DqKernel(const
               if (ok0) vis0 |= 1u << k_local;
               if (ok1) vis1 |= 1u << k_local;
             }
-            const float p0 = ok0 ? FastExp2(fmaf(s[nb][e], p.scale_log2, -lse2[0])) : 0.f;
-            const float p1 = ok1 ? FastExp2(fmaf(s[nb][2 + e], p.scale_log2, -lse2[1])) : 0.f;
+            const float p0 = (ok0 && !isinf(lse2[0]))
+                                 ? FastExp2(fmaf(s[nb][e], p.scale_log2, -lse2[0]))
+                                 : 0.f;
+            const float p1 = (ok1 && !isinf(lse2[1]))
+                                 ? FastExp2(fmaf(s[nb][2 + e], p.scale_log2, -lse2[1]))
+                                 : 0.f;
             s[nb][e] = ok0 ? p0 * (dp[nb][e] - delta[0]) : 0.f;
             s[nb][2 + e] = ok1 ? p1 * (dp[nb][2 + e] - delta[1]) : 0.f;
           }
@@ -1270,25 +1311,56 @@ __device__ __forceinline__ QueryTiles QueryTilesOf(const Params& p, int64_t b, i
 // memory as [kKeys][64] and K as [kKeys][kD]. Unscaled; the host applies the
 // softmax scale once.
 template <typename E, int kD, int kKeys, int kCols>
-__device__ __forceinline__ void AccumulateDq(const Params& p, const E* sS, const E* sK, int rows16,
-                                             int col0, int64_t b, int64_t hq, int64_t m0) {
+__device__ __forceinline__ void AccumulateDq(
+    const Params& p, const E* sS, const E* sK, int rows16, int col0, int64_t b, int64_t hq,
+    int64_t m0, bool full = true, bool sk_has_nf = false, int64_t n0 = 0,
+    const int32_t* lo = nullptr, const int32_t* hi = nullptr,
+    const int64_t* qseg = nullptr, const int64_t* kseg = nullptr, bool segments = false) {
   using T = Traits<E>;
   const int lane = threadIdx.x % 32, g = lane / 4, t4 = lane % 4;
   float acc[kCols / 8][4];
 #pragma unroll
   for (int i = 0; i < kCols / 8; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
+  if (__builtin_expect(full || !sk_has_nf, 1)) {
 #pragma unroll
-  for (int kk = 0; kk < kKeys / 16; ++kk) {
-    uint32_t a[4];
-    LoadMatrixTransposed(a, SmemAddress(sS + Swizzle<64>(kk * 16 + (lane % 8) + (lane / 16) * 8,
-                                                          rows16 / 8 + (lane / 8) % 2)));
+    for (int kk = 0; kk < kKeys / 16; ++kk) {
+      uint32_t a[4];
+      LoadMatrixTransposed(a, SmemAddress(sS + Swizzle<64>(kk * 16 + (lane % 8) + (lane / 16) * 8,
+                                                            rows16 / 8 + (lane / 8) % 2)));
 #pragma unroll
-    for (int nd = 0; nd < kCols / 16; ++nd) {
-      uint32_t bf[4];
-      LoadMatrixTransposed(bf, SmemAddress(sK + Swizzle<kD>(kk * 16 + (lane % 8) + ((lane / 8) % 2) * 8,
-                                                            col0 / 8 + nd * 2 + lane / 16)));
-      T::Mma(acc[2 * nd], a, bf[0], bf[1]);
-      T::Mma(acc[2 * nd + 1], a, bf[2], bf[3]);
+      for (int nd = 0; nd < kCols / 16; ++nd) {
+        uint32_t bf[4];
+        LoadMatrixTransposed(bf, SmemAddress(sK + Swizzle<kD>(kk * 16 + (lane % 8) + ((lane / 8) % 2) * 8,
+                                                              col0 / 8 + nd * 2 + lane / 16)));
+        T::Mma(acc[2 * nd], a, bf[0], bf[1]);
+        T::Mma(acc[2 * nd + 1], a, bf[2], bf[3]);
+      }
+    }
+  } else {
+    const int q0 = rows16 + g, q1 = q0 + 8;
+    const int64_t r0 = m0 + q0, r1 = m0 + q1;
+    for (int k = 0; k < kKeys; ++k) {
+      const int64_t key = n0 + k;
+      if (key >= p.total_length) break;
+      const int64_t ks = segments ? kseg[key] : 0;
+      const bool ok0 = (r0 < p.q_length) && key >= lo[q0] && key <= hi[q0] && (!segments || ks == qseg[q0]);
+      const bool ok1 = (r1 < p.q_length) && key >= lo[q1] && key <= hi[q1] && (!segments || ks == qseg[q1]);
+      if (!ok0 && !ok1) continue;
+      const float ds0 = ok0 ? T::Load(sS, Swizzle<64>(k, q0 / 8) + (q0 % 8)) : 0.f;
+      const float ds1 = ok1 ? T::Load(sS, Swizzle<64>(k, q1 / 8) + (q1 % 8)) : 0.f;
+      for (int i = 0; i < kCols / 8; ++i) {
+        const int col = col0 + i * 8 + 2 * t4;
+        if (col < p.qk_dim) {
+          const float k0 = T::Load(sK, Swizzle<kD>(k, col / 8) + (col % 8));
+          if (ok0) acc[i][0] = fmaf(ds0, k0, acc[i][0]);
+          if (ok1) acc[i][2] = fmaf(ds1, k0, acc[i][2]);
+        }
+        if (col + 1 < p.qk_dim) {
+          const float k1 = T::Load(sK, Swizzle<kD>(k, col / 8) + (col % 8) + 1);
+          if (ok0) acc[i][1] = fmaf(ds0, k1, acc[i][1]);
+          if (ok1) acc[i][3] = fmaf(ds1, k1, acc[i][3]);
+        }
+      }
     }
   }
 #pragma unroll
@@ -1420,6 +1492,9 @@ __global__ void __launch_bounds__(DkdvConfig<kD, kDv>::kThreads, 1) DkdvKernel(c
   for (int i = 0; i < kD / 16; ++i) acc_k[i][0] = acc_k[i][1] = acc_k[i][2] = acc_k[i][3] = 0.f;
 
   __shared__ unsigned long long sG_nf_mask, sQ_nf_mask;
+  __shared__ unsigned int sK_has_nf;
+  if (threadIdx.x == 0) sK_has_nf = 0u;
+  bool first_step = true;
   int64_t step = step0;
   if (step < steps) load_queries(step, 0);
   CopyAsyncCommit();
@@ -1431,6 +1506,17 @@ __global__ void __launch_bounds__(DkdvConfig<kD, kDv>::kThreads, 1) DkdvKernel(c
     CopyAsyncCommit();
     CopyAsyncWait<1>();
     __syncthreads();
+    if (first_step && p.dq_accum != nullptr) {
+      constexpr int kChunksK = kD / 8;
+      for (int idx = threadIdx.x; idx < kBN * kChunksK; idx += kThreads) {
+        const uint4 kv = reinterpret_cast<const uint4*>(sK)[idx];
+        const uint32_t nf = NonFiniteMask2Generic<E>(kv.x) | NonFiniteMask2Generic<E>(kv.y) |
+                            NonFiniteMask2Generic<E>(kv.z) | NonFiniteMask2Generic<E>(kv.w);
+        if (nf != 0u) atomicOr(&sK_has_nf, 1u);
+      }
+      __syncthreads();
+    }
+    first_step = false;
 
     const int64_t hq = hk * p.group + step / span;
     const int64_t m0 = (t_begin + step % span) * kBM;
@@ -1494,7 +1580,9 @@ __global__ void __launch_bounds__(DkdvConfig<kD, kDv>::kThreads, 1) DkdvKernel(c
           if (!full) {
             ok = key >= lo[q] && key <= hi[q] && (!segments || key_seg == qseg[q]);
           }
-          const float pr = ok ? FastExp2(fmaf(st[nb][2 * h + e], p.scale_log2, -lse2[q])) : 0.f;
+          const float pr = (ok && !isinf(lse2[q]))
+                               ? FastExp2(fmaf(st[nb][2 * h + e], p.scale_log2, -lse2[q]))
+                               : 0.f;
           pv[e] = pr;
           dsv[e] = ok ? pr * (dpt[nb][2 * h + e] - dl[q]) : 0.f;
         }
@@ -1639,7 +1727,9 @@ __global__ void __launch_bounds__(DkdvConfig<kD, kDv>::kThreads, 1) DkdvKernel(c
       // dQ rows kg*16.., columns of this half, in 64-column passes.
 #pragma unroll 1
       for (int c = 0; c < kD / 2; c += 64) {
-        AccumulateDq<E, kD, kBN, (kD / 2 < 64 ? kD / 2 : 64)>(p, sS, sK, kg * 16, half * (kD / 2) + c, b, hq, m0);
+        AccumulateDq<E, kD, kBN, (kD / 2 < 64 ? kD / 2 : 64)>(
+            p, sS, sK, kg * 16, half * (kD / 2) + c, b, hq, m0,
+            full, sK_has_nf != 0u, n0, lo, hi, qseg, kseg, segments);
       }
     }
 
@@ -1789,6 +1879,9 @@ __global__ void __launch_bounds__(DkdvRegConfig<kD, kDv>::kThreads, 1) DkdvRegKe
   for (int i = 0; i < kD / 8; ++i) acc_k[i][0] = acc_k[i][1] = acc_k[i][2] = acc_k[i][3] = 0.f;
 
   __shared__ unsigned long long sG_nf_mask, sQ_nf_mask;
+  __shared__ unsigned int sK_has_nf;
+  if (threadIdx.x == 0) sK_has_nf = 0u;
+  bool first_step = true;
   int64_t step = step0;
   if (step < steps) load_queries(step, 0);
   CopyAsyncCommit();
@@ -1800,6 +1893,17 @@ __global__ void __launch_bounds__(DkdvRegConfig<kD, kDv>::kThreads, 1) DkdvRegKe
     CopyAsyncCommit();
     CopyAsyncWait<1>();
     __syncthreads();
+    if (first_step && p.dq_accum != nullptr) {
+      constexpr int kChunksK = kD / 8;
+      for (int idx = threadIdx.x; idx < kBN * kChunksK; idx += kThreads) {
+        const uint4 kv = reinterpret_cast<const uint4*>(sK)[idx];
+        const uint32_t nf = NonFiniteMask2Generic<E>(kv.x) | NonFiniteMask2Generic<E>(kv.y) |
+                            NonFiniteMask2Generic<E>(kv.z) | NonFiniteMask2Generic<E>(kv.w);
+        if (nf != 0u) atomicOr(&sK_has_nf, 1u);
+      }
+      __syncthreads();
+    }
+    first_step = false;
 
     const int64_t hq = hk * p.group + step / span;
     const int64_t m0 = (t_begin + step % span) * kBM;
@@ -1869,8 +1973,12 @@ __global__ void __launch_bounds__(DkdvRegConfig<kD, kDv>::kThreads, 1) DkdvRegKe
             ok0 = key0 >= lo[q] && key0 <= hi[q] && (!segments || kseg0 == qseg[q]);
             ok1 = key1 >= lo[q] && key1 <= hi[q] && (!segments || kseg1 == qseg[q]);
           }
-          const float p0 = ok0 ? FastExp2(fmaf(st[nb][e], p.scale_log2, -lse2[q])) : 0.f;
-          const float p1 = ok1 ? FastExp2(fmaf(st[nb][2 + e], p.scale_log2, -lse2[q])) : 0.f;
+          const float p0 = (ok0 && !isinf(lse2[q]))
+                               ? FastExp2(fmaf(st[nb][e], p.scale_log2, -lse2[q]))
+                               : 0.f;
+          const float p1 = (ok1 && !isinf(lse2[q]))
+                               ? FastExp2(fmaf(st[nb][2 + e], p.scale_log2, -lse2[q]))
+                               : 0.f;
           st[nb][e] = p0;
           st[nb][2 + e] = p1;
           dpt[nb][e] = ok0 ? p0 * (dpt[nb][e] - dl[q]) : 0.f;
@@ -2051,7 +2159,9 @@ __global__ void __launch_bounds__(DkdvRegConfig<kD, kDv>::kThreads, 1) DkdvRegKe
     if (fused_dq) {
       __syncthreads();
       // 64 query rows x kD columns over 8 warps: 4 row groups x 2 column halves.
-      AccumulateDq<E, kD, kBN, kD / 2>(p, sS, sK, (warp & 3) * 16, (warp >> 2) * (kD / 2), b, hq, m0);
+      AccumulateDq<E, kD, kBN, kD / 2>(
+          p, sS, sK, (warp & 3) * 16, (warp >> 2) * (kD / 2), b, hq, m0,
+          cta_full, sK_has_nf != 0u, n0, lo, hi, qseg, kseg, segments);
     }
 
     step = following;

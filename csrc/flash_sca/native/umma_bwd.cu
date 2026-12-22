@@ -694,16 +694,17 @@ void LaunchSoftDeltaBackwardPhases(const Params& gp, const umma::UmmaLaunchParam
     cudaStream_t fork_stream = nullptr;
     cudaEvent_t ready = nullptr;
     cudaEvent_t done = nullptr;
+    bool fork_active = false;
     bool joined = false;
     void Join() {
-      if (!joined && done != nullptr && fork_stream != nullptr && main_stream != nullptr) {
-        joined = true;
+      if (fork_active && !joined && done != nullptr) {
         C10_CUDA_CHECK(cudaEventRecord(done, fork_stream));
         C10_CUDA_CHECK(cudaStreamWaitEvent(main_stream, done, 0));
+        joined = true;
       }
     }
     ~SoftDeltaForkGuard() {
-      if (!joined && done != nullptr && fork_stream != nullptr && main_stream != nullptr) {
+      if (fork_active && !joined && done != nullptr) {
         (void)cudaEventRecord(done, fork_stream);
         (void)cudaStreamWaitEvent(main_stream, done, 0);
       }
@@ -725,6 +726,7 @@ void LaunchSoftDeltaBackwardPhases(const Params& gp, const umma::UmmaLaunchParam
     RecordPhase(Phase::kDk, Body::kNone, Body::kNone, State::kSkipped);
     RecordPhase(Phase::kDv, Body::kNone, Body::kNone, State::kSkipped);
   }
+  guard.fork_active = true;
   LaunchLeaf(umma::BackwardProduct::kDq, gcall, fork.stream());
   LaunchLeaf(umma::BackwardProduct::kDq, scall, fork.stream());
   guard.Join();

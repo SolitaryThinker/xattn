@@ -222,13 +222,167 @@ def test_flash_sca_alpha_zero_preserves_nonfinite_v(
         out = xattn.flash_sca(
             q, k, v, chunk_size=128, scale=1.0, bos_mask=bos, high_precision_level=high_prec
         )
-        # Query row 127 sees all 128 keys -> must remain non-finite in col 0 (+Inf*0=NaN or +Inf) and col 1 (NaN).
-        assert not torch.isfinite(out[0, 127, :, 0]).any(), (
-            f"Admitted +Inf V erased on alpha==0 (high_on_second={high_on_second})"
+        # Query row 127 sees all 128 keys -> both walk directions evaluate (+Inf)*0 = NaN in col 0 and NaN in col 1.
+        assert torch.isnan(out[0, 127, :, 0]).all(), (
+            f"Admitted +Inf V did not produce NaN on alpha==0/P==0 (high_on_second={high_on_second})"
         )
         assert torch.isnan(out[0, 127, :, 1]).all(), (
             f"Admitted NaN V erased on alpha==0 (high_on_second={high_on_second})"
         )
+
+
+@pytest.mark.parametrize(
+    "hq,hkv,dim,high_prec,env_override",
+    [
+        (12, 4, 128, 0, {}),
+        (4, 4, 128, 0, {}),
+        (8, 4, 64, 0, {}),
+        (8, 4, 128, 0, {"XATTN_SCA_UMMA_FWD": "0"}),
+        (8, 4, 128, 1, {}),
+        (8, 4, 128, 0, {"XATTN_SCA_UMMA_FWD": "1"}),
+    ],
+)
+def test_flash_sca_finite_pv_overflow_then_alpha_zero_recovers(
+    monkeypatch, hq, hkv, dim, high_prec, env_override
+):
+    """Overflow of purely finite PV terms (2^127 + 2^127) before a score jump (alpha == 0) must not produce NaN."""
+    _require_cuda()
+    for k_env, v_env in env_override.items():
+        monkeypatch.setenv(k_env, v_env)
+    device = torch.device("cuda")
+    length = 128
+    for high_on_second in (True, False):
+        q = torch.zeros((1, length, hq, dim), dtype=torch.bfloat16, device=device)
+        k = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device)
+        v = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device)
+        q[:, :, :, 0] = 1.0
+        if high_on_second:
+            k[:, 64:, :, 0] = 200.0
+            v[:, 0, :, 0] = 2.0**127
+            v[:, 1, :, 0] = 2.0**127
+            v[:, 64:, :, 0] = 1.0
+        else:
+            k[:, :64, :, 0] = 200.0
+            v[:, 64, :, 0] = 2.0**127
+            v[:, 65, :, 0] = 2.0**127
+            v[:, :64, :, 0] = 1.0
+        bos = _make_bos_mask(1, [length], device)
+        out = xattn.flash_sca(
+            q, k, v, chunk_size=128, scale=1.0, bos_mask=bos, high_precision_level=high_prec
+        )
+        torch.testing.assert_close(
+            out[0, 127, :, 0].float(),
+            torch.ones(hq, device=device),
+            atol=1e-2,
+            rtol=1e-2,
+            msg=f"Finite PV overflow turned into NaN on alpha==0 (high_on_second={high_on_second})",
+        )
+
+
+@pytest.mark.parametrize("high_prec", [0, 1])
+def test_flash_sca_generic_first_vis_and_score_diff_overflow(monkeypatch, high_prec):
+    """Generic forward must preserve earlier admitted 0*Inf=NaN across first_vis and handle finite score-diff overflow."""
+    _require_cuda()
+    monkeypatch.setenv("XATTN_SCA_UMMA_FWD", "0")
+    device = torch.device("cuda")
+    length, hq, hkv, dim = 65, 4, 2, 64
+
+    # 1. Tile 0 has scores [-Inf]*64 and V[0,0]=+Inf (admitted 0*Inf=NaN, row_max stays -Inf);
+    #    Tile 1 has score 0 and V[64,0]=1 -> first_vis must NOT erase tile 0's NaN!
+    q = torch.zeros((1, length, hq, dim), dtype=torch.bfloat16, device=device)
+    k = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device)
+    v = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device)
+    q[:, :, :, 0] = 1.0
+    k[:, :64, :, 0] = float("-inf")
+    v[:, 0, :, 0] = float("inf")
+    v[:, 64, :, 0] = 1.0
+    out = xattn.flash_sca(q, k, v, chunk_size=128, scale=1.0, high_precision_level=high_prec)
+    assert torch.isnan(out[0, 64, :, 0]).all(), "Generic first_vis erased earlier admitted 0*Inf NaN"
+
+    # 2. Finite BF16 score-difference overflow: [-2^127]*64 then +2^127 at scale=1e-100 and 2^-126.
+    k2 = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device)
+    v2 = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device)
+    k2[:, :64, :, 0] = -(2.0**127)
+    k2[:, 64, :, 0] = 2.0**127
+    v2[:, :64, :, 0] = 1.0
+    out_tiny = xattn.flash_sca(q, k2, v2, chunk_size=128, scale=1e-100, high_precision_level=high_prec)
+    assert torch.isfinite(out_tiny[0, 64, :, 0]).all()
+    torch.testing.assert_close(
+        out_tiny[0, 64, :, 0].float(),
+        torch.full((hq,), 64.0 / 65.0, device=device),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+    out_sub = xattn.flash_sca(q, k2, v2, chunk_size=128, scale=2.0**-126, high_precision_level=high_prec)
+    assert torch.isfinite(out_sub[0, 64, :, 0]).all()
+    expected_sub = 64.0 / (64.0 + math.exp(4.0))
+    torch.testing.assert_close(
+        out_sub[0, 64, :, 0].float(),
+        torch.full((hq,), expected_sub, device=device),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+
+
+def test_flash_sca_generic_bwd_inf_lse_zero_probability(monkeypatch):
+    """Generic backward must force P=0 on +-Inf LSE even when score=-Inf and scale=1e-100 (scale_log2==0)."""
+    _require_cuda()
+    monkeypatch.setenv("XATTN_SCA_UMMA_FWD", "0")
+    monkeypatch.setenv("XATTN_SCA_BWD_ARM", "generic")
+    device = torch.device("cuda")
+    for dim in (64, 128, 256):
+        q = torch.zeros((1, 1, 4, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+        k = torch.zeros((1, 1, 2, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+        v = torch.ones((1, 1, 2, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+        dy = torch.ones((1, 1, 4, dim), dtype=torch.bfloat16, device=device)
+        with torch.no_grad():
+            q[:, :, :, 0] = 1.0
+            k[:, :, :, 0] = float("-inf")
+        out = xattn.flash_sca(q, k, v, chunk_size=128, scale=1e-100, deterministic=True)
+        out.backward(dy)
+        assert not torch.isnan(v.grad).any(), f"dim={dim}: generic bwd turned -Inf LSE into NaN dV"
+        assert (v.grad == 0).all(), f"dim={dim}: expected exact zero dV for -Inf LSE"
+
+
+def test_softdelta_default_stream_backward_join():
+    """Paired SoftDelta backward on CUDA default stream (stream 0) must join fork stream before returning."""
+    _require_cuda()
+    device = torch.device("cuda")
+    torch.manual_seed(123)
+    B, L, Hq, Hkv, D = 1, 256, 12, 4, 128
+    scale = 1.0 / math.sqrt(D)
+    bos = _make_bos_mask(B, [64, 96, 96], device)
+    q0 = torch.randn((B, L, Hq, D), dtype=torch.bfloat16, device=device) * 0.5
+    qk0 = torch.randn((B, L, Hkv, D), dtype=torch.bfloat16, device=device) * 0.5
+    kk0 = torch.randn((B, L, Hkv, D), dtype=torch.bfloat16, device=device) * 0.5
+    v0 = torch.randn((B, L, Hkv, D), dtype=torch.bfloat16, device=device) * 0.5
+    g0 = torch.randn((B, L, Hq), dtype=torch.bfloat16, device=device) * 0.2
+    dy0 = torch.randn((B, L, Hq, D), dtype=torch.bfloat16, device=device) * 0.5
+
+    def run_once(stream):
+        with torch.cuda.stream(stream):
+            q = q0.clone().requires_grad_(True)
+            qk = qk0.clone().requires_grad_(True)
+            kk = kk0.clone().requires_grad_(True)
+            v = v0.clone().requires_grad_(True)
+            g = g0.clone().requires_grad_(True)
+            y = xattn.sliding_chunk_softdelta_attention(
+                q, kk, qk, v, g, chunk_size=128, scale=scale, bos_mask=bos, deterministic=True
+            )
+            y.backward(dy0)
+            # Immediately consume dQ on the same stream (stream 0) without synchronizing host.
+            dq_copy = q.grad.clone()
+            dk_read_copy = qk.grad.clone()
+        return dq_copy, dk_read_copy
+
+    s_nondefault = torch.cuda.Stream()
+    ref_dq, ref_dkr = run_once(s_nondefault)
+    torch.cuda.synchronize()
+    for _ in range(10):
+        dq_def, dkr_def = run_once(torch.cuda.default_stream())
+        torch.cuda.synchronize()
+        assert torch.equal(_bf16_bits(dq_def), _bf16_bits(ref_dq))
+        assert torch.equal(_bf16_bits(dkr_def), _bf16_bits(ref_dkr))
 
 
 @pytest.mark.parametrize(
