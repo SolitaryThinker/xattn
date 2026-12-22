@@ -928,9 +928,9 @@ __device__ __forceinline__ void K2CoreBody(
 #pragma unroll
             for (int blk = 0; blk < 2; ++blk) {
               const int q0 = (warp / 4) * 64 + blk * 32; uint32_t packed[16];
-              if (full_tile) kvr128::PStageFullInPlace<E>(pe[blk], nl + q0, p.scale, packed);
+              if (full_tile) kvr128::PStageFullInPlace<E>(pe[blk], nl + q0, p.scale, p.scale_log2, packed);
               else {
-                kvr128::PStageVmInPlace<E>(pe[blk], nl + q0, vm[blk], p.scale, packed);
+                kvr128::PStageVmInPlace<E>(pe[blk], nl + q0, vm[blk], p.scale, p.scale_log2, packed);
                 if (blk == 0) K2ExtractProbMasks(packed, p_pos0, p_nan0);
                 else K2ExtractProbMasks(packed, p_pos1, p_nan1);
               }
@@ -941,9 +941,9 @@ __device__ __forceinline__ void K2CoreBody(
             for (int blk = 0; blk < 2; ++blk) {
               const int q0 = (warp / 4) * 64 + blk * 32; uint32_t packed[16];
               TmemLoad32(lane_base | (tb + 256 + q0), pe[blk]); TmemWaitLd();
-              if (full_tile) kvr128::PStageFullInPlace<E>(pe[blk], nl + q0, p.scale, packed);
+              if (full_tile) kvr128::PStageFullInPlace<E>(pe[blk], nl + q0, p.scale, p.scale_log2, packed);
               else {
-                kvr128::PStageVmInPlace<E>(pe[blk], nl + q0, vm[blk], p.scale, packed);
+                kvr128::PStageVmInPlace<E>(pe[blk], nl + q0, vm[blk], p.scale, p.scale_log2, packed);
                 if (blk == 0) K2ExtractProbMasks(packed, p_pos0, p_nan0);
                 else K2ExtractProbMasks(packed, p_pos1, p_nan1);
               }

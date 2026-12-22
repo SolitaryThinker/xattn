@@ -374,18 +374,19 @@ __device__ __forceinline__ float ElemMaxFinite<__nv_bfloat16>() {
 }
 
 // Compute (a - b) * scale_log2 without FP32 subtraction overflow on finite scores
-// (e.g. -2^127 - +2^127 = -2^128), without 0 * +Inf = NaN when scale_log2 overflows
-// for finite scale (e.g. scale = 3*2^126), and without (-Inf) * 0 = NaN on tiny scales.
-__device__ __forceinline__ float ScaledDiff(float a, float b, float scale_log2) {
+// (e.g. -2^127 - +2^127 = -2^128), without 0 * +Inf = NaN or Inf underflow when
+// scale_log2 overflows for finite scale (e.g. scale = 3*2^126), and without
+// (-Inf) * 0 = NaN on tiny scales.
+__device__ __forceinline__ float ScaledDiff(float a, float b, float scale, float scale_log2) {
   if (a == -INFINITY) return -INFINITY;
   if (a == b && isfinite(a)) return 0.f;
   const float diff = a - b;
-  if (__builtin_expect(isfinite(diff), 1)) {
+  if (__builtin_expect(isfinite(diff) && isfinite(scale_log2), 1)) {
     return diff * scale_log2;
   }
-  if (isfinite(a) && isfinite(b)) {
+  if (isfinite(a) && isfinite(b) && isfinite(scale)) {
     return static_cast<float>((static_cast<double>(a) - static_cast<double>(b)) *
-                              static_cast<double>(scale_log2));
+                              static_cast<double>(scale) * 1.44269504088896340736);
   }
   return (diff == -INFINITY && scale_log2 == 0.f) ? -INFINITY : (diff * scale_log2);
 }
@@ -393,11 +394,12 @@ __device__ __forceinline__ float ScaledDiff(float a, float b, float scale_log2) 
 // Cold FP64 fallback for a single (row, col) output element whose FP32 PV
 // accumulator overflowed or whose normalized FP32 value exceeded ElemMaxFinite<E>().
 // Computes dot products in FP32 to match forward MMA's -Inf overflow semantics,
-// then runs an online-max FP64 softmax accumulation over visible keys.
+// preserves forward's rounded 0 * Inf = NaN for admitted non-finite V, and runs
+// online-max FP64 softmax accumulation for all finite values.
 template <typename E>
 __device__ __forceinline__ float RecomputeOverflowedElemF64(
     const Params& p, int64_t b, int64_t hq, int64_t hk, int64_t row, int col,
-    Bounds bd, bool segments, int64_t qseg, const int64_t* kseg) {
+    Bounds bd, bool segments, int64_t qseg, const int64_t* kseg, float max_score) {
   using T = Traits<E>;
   const E* const qrow = reinterpret_cast<const E*>(p.q.ptr) + b * p.q.batch_stride +
                         hq * p.q.head_stride + row * p.q.row_stride;
@@ -416,6 +418,30 @@ __device__ __forceinline__ float RecomputeOverflowedElemF64(
     for (int d = 0; d < p.qk_dim; ++d) {
       dot = fmaf(T::Load(qrow, d), T::Load(krow, d), dot);
     }
+    const float v_f = T::Load(vrow, col);
+    if (!isfinite(v_f)) {
+      const float p_fwd =
+          (dot == -INFINITY)
+              ? 0.f
+              : T::Round(FastExp2(ScaledDiff(dot, max_score, p.scale, p.scale_log2)));
+      if (p_fwd == 0.f || isnan(v_f)) {
+        return __int_as_float(0x7fc00000);
+      }
+      const double dot_d = static_cast<double>(dot);
+      if (!has_m || ((scale_d >= 0.0) ? (dot_d > m_d) : (dot_d < m_d))) {
+        if (has_m) {
+          const double corr = exp((m_d - dot_d) * scale_d);
+          num *= corr;
+          den *= corr;
+        }
+        m_d = dot_d;
+        has_m = true;
+      }
+      const double p_d = (dot_d == m_d) ? 1.0 : exp((dot_d - m_d) * scale_d);
+      num += p_d * static_cast<double>(v_f);
+      den += p_d;
+      continue;
+    }
     if (dot == -INFINITY) continue;
     const double dot_d = static_cast<double>(dot);
     if (!has_m || ((scale_d >= 0.0) ? (dot_d > m_d) : (dot_d < m_d))) {
@@ -428,7 +454,7 @@ __device__ __forceinline__ float RecomputeOverflowedElemF64(
       has_m = true;
     }
     const double p_d = (dot_d == m_d) ? 1.0 : exp((dot_d - m_d) * scale_d);
-    num += p_d * static_cast<double>(T::Load(vrow, col));
+    num += p_d * static_cast<double>(v_f);
     den += p_d;
   }
   return den > 0.0 ? static_cast<float>(num / den) : 0.f;
@@ -608,7 +634,8 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
         const float m_use = m == -INFINITY ? 0.f : m;
         // Guard first_vis and finite-score subtraction overflow so scale_log2 == 0.f or tiny
         // normal scales never compute (-Inf) * 0 = NaN or drop finite tiles prematurely.
-        const float correction = first_vis ? 0.f : FastExp2(ScaledDiff(row_max[h], m_use, p.scale_log2));
+        const float correction =
+            first_vis ? 0.f : FastExp2(ScaledDiff(row_max[h], m_use, p.scale, p.scale_log2));
         row_max[h] = m;
         float sum = 0.f;
 #pragma unroll
@@ -619,7 +646,7 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
             // Center before scaling on both precision modes so large |m_use| never loses its
             // sole/max key to m_use * scale_log2 rounding mismatch (e.g. -3*2^31 * log2(e)).
             const float y =
-                (x == -INFINITY) ? 0.f : FastExp2(ScaledDiff(x, m_use, p.scale_log2));
+                (x == -INFINITY) ? 0.f : FastExp2(ScaledDiff(x, m_use, p.scale, p.scale_log2));
             s[nb][2 * h + e] = y;
             sum += y;
           }
@@ -655,6 +682,18 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
                                                  nv * 2 + lane / 16)));
           T::Mma(acc[2 * nv], a, bf[0], bf[1]);
           T::Mma(acc[2 * nv + 1], a, bf[2], bf[3]);
+        }
+      }
+      // Latch purely-finite PV overflow BEFORE same-tile non-finite V fixup so a sanitized
+      // same-tile -Inf V added onto an overflowed finite subtotal (+Inf) still triggers replay.
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+#pragma unroll
+        for (int i = 0; i < kDv / 8; ++i) {
+          const bool nf0 = ((nf_acc[h] >> (2 * i)) & 1ull) != 0ull;
+          const bool nf1 = ((nf_acc[h] >> (2 * i + 1)) & 1ull) != 0ull;
+          if (!nf0 && !isfinite(acc[i][2 * h])) ovf_acc[h] |= 1ull << (2 * i);
+          if (!nf1 && !isfinite(acc[i][2 * h + 1])) ovf_acc[h] |= 1ull << (2 * i + 1);
         }
       }
       {
@@ -721,17 +760,6 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
           }
         }
       }
-      // Latch any purely-finite PV overflow before a later tile clears or adds non-finite V.
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-#pragma unroll
-        for (int i = 0; i < kDv / 8; ++i) {
-          const bool nf0 = ((nf_acc[h] >> (2 * i)) & 1ull) != 0ull;
-          const bool nf1 = ((nf_acc[h] >> (2 * i + 1)) & 1ull) != 0ull;
-          if (!nf0 && !isfinite(acc[i][2 * h])) ovf_acc[h] |= 1ull << (2 * i);
-          if (!nf1 && !isfinite(acc[i][2 * h + 1])) ovf_acc[h] |= 1ull << (2 * i + 1);
-        }
-      }
       __syncthreads();
     }
   }
@@ -765,11 +793,12 @@ __global__ void __launch_bounds__(ForwardConfig<kD, kDv>::kThreads, 1)
         const Bounds bd_h = h ? bound1 : bound0;
         const int64_t qseg_h = h ? seg1 : seg0;
         if (fix0) {
-          x = RecomputeOverflowedElemF64<E>(p, b, hq, hk, row, col, bd_h, segments, qseg_h, kseg);
+          x = RecomputeOverflowedElemF64<E>(p, b, hq, hk, row, col, bd_h, segments, qseg_h, kseg,
+                                            row_max[h]);
         }
         if (fix1) {
           y = RecomputeOverflowedElemF64<E>(p, b, hq, hk, row, col + 1, bd_h, segments, qseg_h,
-                                            kseg);
+                                            kseg, row_max[h]);
         }
       }
       *reinterpret_cast<uint32_t*>(reinterpret_cast<E*>(p.y) + out_row + col) = T::Pack(x, y);
@@ -1066,17 +1095,17 @@ DeltaVectorKernel(const E* __restrict__ dy_ptr, const E* __restrict__ sv_ptr,
   }
 }
 
-// Reconstruct P = exp(score * scale - lse_nat) from raw natural-log LSE so:
-// - +/-Inf input LSE always maps to P == 0 while NaN LSE propagates;
-// - large finite natural LSEs (e.g. 3*2^126) do not prematurely overflow to Inf during base-2 scaling;
-// - __fmul_rn(score, scale) matches forward's rounded row_max * p.scale so large sole keys
-//   (e.g. 17*2^28 * ln(2)) do not suffer FMA residual cancellation;
-// - score == -Inf on finite-LSE rows never evaluates (-Inf) * 0 = NaN on tiny scales.
-__device__ __forceinline__ float BwdProb(float score, float scale, float lse_nat) {
-  const float prod = __fmul_rn(score, scale);
-  const float diff = prod - lse_nat;
-  if (__builtin_expect(isfinite(diff), 1)) {
-    return FastExp2(diff * kLog2e);
+// Reconstruct P = exp2(fmaf(score, scale_log2, -lse_nat * log2(e))) matching the baseline
+// formula for all finite lse2 and scale_log2 while:
+// - mapping +/-Inf input LSE to P == 0 and preserving NaN LSE;
+// - mapping admitted score == -Inf on finite-LSE rows to P == 0 (even at scale_log2 == 0);
+// - falling back to FP64 when finite lse_nat or scale overflows base-2 conversion (e.g. 3*2^126).
+__device__ __forceinline__ float BwdProb(float score, float scale, float scale_log2,
+                                         float lse_nat) {
+  const float lse2 = lse_nat * kLog2e;
+  const float x = fmaf(score, scale_log2, -lse2);
+  if (__builtin_expect(isfinite(x), 1)) {
+    return FastExp2(x);
   }
   if (isinf(lse_nat)) return 0.f;
   if (isnan(lse_nat)) return lse_nat;
@@ -1086,7 +1115,7 @@ __device__ __forceinline__ float BwdProb(float score, float scale, float lse_nat
         static_cast<double>(score) * static_cast<double>(scale) - static_cast<double>(lse_nat);
     return FastExp2(static_cast<float>(diff_d * 1.44269504088896340736));
   }
-  return FastExp2(diff * kLog2e);
+  return FastExp2(x);
 }
 
 template <int kD, int kDv>
@@ -1243,8 +1272,8 @@ __global__ void __launch_bounds__(DqConfig<kD, kDv>::kThreads, 1) DqKernel(const
               if (ok0) vis0 |= 1u << k_local;
               if (ok1) vis1 |= 1u << k_local;
             }
-            const float p0 = ok0 ? BwdProb(s[nb][e], p.scale, lse_nat[0]) : 0.f;
-            const float p1 = ok1 ? BwdProb(s[nb][2 + e], p.scale, lse_nat[1]) : 0.f;
+            const float p0 = ok0 ? BwdProb(s[nb][e], p.scale, p.scale_log2, lse_nat[0]) : 0.f;
+            const float p1 = ok1 ? BwdProb(s[nb][2 + e], p.scale, p.scale_log2, lse_nat[1]) : 0.f;
             s[nb][e] = ok0 ? p0 * (dp[nb][e] - delta[0]) : 0.f;
             s[nb][2 + e] = ok1 ? p1 * (dp[nb][2 + e] - delta[1]) : 0.f;
           }
@@ -1682,7 +1711,7 @@ __global__ void __launch_bounds__(DkdvConfig<kD, kDv>::kThreads, 1) DkdvKernel(c
           if (!full) {
             ok = key >= lo[q] && key <= hi[q] && (!segments || key_seg == qseg[q]);
           }
-          const float pr = ok ? BwdProb(st[nb][2 * h + e], p.scale, lse_nat[q]) : 0.f;
+          const float pr = ok ? BwdProb(st[nb][2 * h + e], p.scale, p.scale_log2, lse_nat[q]) : 0.f;
           pv[e] = pr;
           dsv[e] = ok ? pr * (dpt[nb][2 * h + e] - dl[q]) : 0.f;
         }
@@ -2073,8 +2102,8 @@ __global__ void __launch_bounds__(DkdvRegConfig<kD, kDv>::kThreads, 1) DkdvRegKe
             ok0 = key0 >= lo[q] && key0 <= hi[q] && (!segments || kseg0 == qseg[q]);
             ok1 = key1 >= lo[q] && key1 <= hi[q] && (!segments || kseg1 == qseg[q]);
           }
-          const float p0 = ok0 ? BwdProb(st[nb][e], p.scale, lse_nat[q]) : 0.f;
-          const float p1 = ok1 ? BwdProb(st[nb][2 + e], p.scale, lse_nat[q]) : 0.f;
+          const float p0 = ok0 ? BwdProb(st[nb][e], p.scale, p.scale_log2, lse_nat[q]) : 0.f;
+          const float p1 = ok1 ? BwdProb(st[nb][2 + e], p.scale, p.scale_log2, lse_nat[q]) : 0.f;
           st[nb][e] = p0;
           st[nb][2 + e] = p1;
           dpt[nb][e] = ok0 ? p0 * (dpt[nb][e] - dl[q]) : 0.f;

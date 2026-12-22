@@ -1257,36 +1257,18 @@ __global__ void __launch_bounds__(
         // FULL rounds the exponent's argument once (fmaf), the masked path twice (s was scaled
         // above, then + mneg): not bit-equal for one score (see the header's Rounding note).
         if (full) {
-          if (__builtin_expect(__all_sync(0xffffffffu, fabsf(m_used) < 4096.f), 1)) {
 #pragma unroll
-            for (int c = 0; c < kCols; c += 4) {
-              const float2 y01 = Ffma2(make_float2(s[c + 0], s[c + 1]), sl2x2, mx2);
-              const float2 y23 = Ffma2(make_float2(s[c + 2], s[c + 3]), sl2x2, mx2);
-              const float2 e01 = make_float2(Ex2(y01.x), Ex2(y01.y));
-              const float2 e23 = make_float2(Ex2(y23.x), Ex2(y23.y));
-              if constexpr (!Pl::kRowSumMma) {
-                acc0 = Fadd2(acc0, e01);
-                acc1 = Fadd2(acc1, e23);
-              }
-              pk[c / 2] = PackOf<E>::Pack2(e01.x, e01.y);
-              pk[c / 2 + 1] = PackOf<E>::Pack2(e23.x, e23.y);
+          for (int c = 0; c < kCols; c += 4) {
+            const float2 y01 = Ffma2(make_float2(s[c + 0], s[c + 1]), sl2x2, mx2);
+            const float2 y23 = Ffma2(make_float2(s[c + 2], s[c + 3]), sl2x2, mx2);
+            const float2 e01 = make_float2(Ex2(y01.x), Ex2(y01.y));
+            const float2 e23 = make_float2(Ex2(y23.x), Ex2(y23.y));
+            if constexpr (!Pl::kRowSumMma) {
+              acc0 = Fadd2(acc0, e01);
+              acc1 = Fadd2(acc1, e23);
             }
-          } else {
-            // Large |m_used| fallback: match the masked branch's rounded Fmul2 + Fadd2 so tied
-            // maxima across full and masked tiles receive identical weight.
-#pragma unroll
-            for (int c = 0; c < kCols; c += 4) {
-              const float2 y01 = Fadd2(Fmul2(make_float2(s[c + 0], s[c + 1]), sl2x2), mx2);
-              const float2 y23 = Fadd2(Fmul2(make_float2(s[c + 2], s[c + 3]), sl2x2), mx2);
-              const float2 e01 = make_float2(Ex2(y01.x), Ex2(y01.y));
-              const float2 e23 = make_float2(Ex2(y23.x), Ex2(y23.y));
-              if constexpr (!Pl::kRowSumMma) {
-                acc0 = Fadd2(acc0, e01);
-                acc1 = Fadd2(acc1, e23);
-              }
-              pk[c / 2] = PackOf<E>::Pack2(e01.x, e01.y);
-              pk[c / 2 + 1] = PackOf<E>::Pack2(e23.x, e23.y);
-            }
+            pk[c / 2] = PackOf<E>::Pack2(e01.x, e01.y);
+            pk[c / 2 + 1] = PackOf<E>::Pack2(e23.x, e23.y);
           }
         } else {
 #pragma unroll
@@ -1323,8 +1305,6 @@ __global__ void __launch_bounds__(
           TmemFenceAfterSync();
           const float a = need ? alpha : 1.f;
           const bool clear = need && alpha == 0.f;
-          const int prior_lo = max(bd.lo, kb + Pl::kKeys);
-          const int prior_hi = min(bd.hi, (t1 + 1) * Pl::kKeys - 1);
           if constexpr (kOCols % 64 == 0) {
 #pragma unroll 1
             for (int c = 0; c < kOCols; c += 64) {
@@ -1332,34 +1312,15 @@ __global__ void __launch_bounds__(
               Ld64(lane_base | (tbase + Pl::kOCol + ocol0 + c), o);
               uint32_t w0[32], w1[32];
               const float2 a2 = make_float2(a, a);
-              uint64_t inf_bits = 0ull;
 #pragma unroll
               for (int x = 0; x < 16; ++x) {
                 const float2 p0 = Fmul2(make_float2(o[2 * x], o[2 * x + 1]), a2);
                 const float2 p1 = Fmul2(make_float2(o[32 + 2 * x], o[32 + 2 * x + 1]), a2);
-                if (clear) {
-                  if (isinf(o[2 * x])) inf_bits |= 1ull << (2 * x);
-                  if (isinf(o[2 * x + 1])) inf_bits |= 1ull << (2 * x + 1);
-                  if (isinf(o[32 + 2 * x])) inf_bits |= 1ull << (32 + 2 * x);
-                  if (isinf(o[32 + 2 * x + 1])) inf_bits |= 1ull << (32 + 2 * x + 1);
-                }
                 w0[2 * x] = __float_as_uint((clear && isfinite(o[2 * x])) ? 0.f : p0.x);
                 w0[2 * x + 1] = __float_as_uint((clear && isfinite(o[2 * x + 1])) ? 0.f : p0.y);
                 w1[2 * x] = __float_as_uint((clear && isfinite(o[32 + 2 * x])) ? 0.f : p1.x);
                 w1[2 * x + 1] =
                     __float_as_uint((clear && isfinite(o[32 + 2 * x + 1])) ? 0.f : p1.y);
-              }
-              if (__builtin_expect(inf_bits != 0ull, 0)) {
-                const uint64_t nf_cols = FindPriorNonFiniteVCols<E>(
-                    inf_bits, p, b, kvh, ocol0 + c, prior_lo, prior_hi, seg, qseg, kplane);
-                const uint64_t zero_cols = inf_bits & ~nf_cols;
-                if (zero_cols != 0ull) {
-#pragma unroll
-                  for (int z = 0; z < 32; ++z) {
-                    if (zero_cols & (1ull << z)) w0[z] = 0u;
-                    if (zero_cols & (1ull << (32 + z))) w1[z] = 0u;
-                  }
-                }
               }
               TmemStore32(lane_base | (tbase + Pl::kOCol + ocol0 + c), w0);
               TmemStore32(lane_base | (tbase + Pl::kOCol + ocol0 + c + 32), w1);
@@ -1372,28 +1333,11 @@ __global__ void __launch_bounds__(
               Ld32(lane_base | (tbase + Pl::kOCol + ocol0 + c), o);
               uint32_t w0[32];
               const float2 a2 = make_float2(a, a);
-              uint32_t inf_bits = 0u;
 #pragma unroll
               for (int x = 0; x < 16; ++x) {
                 const float2 p0 = Fmul2(make_float2(o[2 * x], o[2 * x + 1]), a2);
-                if (clear) {
-                  if (isinf(o[2 * x])) inf_bits |= 1u << (2 * x);
-                  if (isinf(o[2 * x + 1])) inf_bits |= 1u << (2 * x + 1);
-                }
                 w0[2 * x] = __float_as_uint((clear && isfinite(o[2 * x])) ? 0.f : p0.x);
                 w0[2 * x + 1] = __float_as_uint((clear && isfinite(o[2 * x + 1])) ? 0.f : p0.y);
-              }
-              if (__builtin_expect(inf_bits != 0u, 0)) {
-                const uint64_t nf_cols = FindPriorNonFiniteVCols<E>(
-                    static_cast<uint64_t>(inf_bits), p, b, kvh, ocol0 + c, prior_lo, prior_hi,
-                    seg, qseg, kplane);
-                const uint32_t zero_cols = inf_bits & ~static_cast<uint32_t>(nf_cols);
-                if (zero_cols != 0u) {
-#pragma unroll
-                  for (int z = 0; z < 32; ++z) {
-                    if (zero_cols & (1u << z)) w0[z] = 0u;
-                  }
-                }
               }
               TmemStore32(lane_base | (tbase + Pl::kOCol + ocol0 + c), w0);
             }
@@ -2262,32 +2206,16 @@ __global__ void __launch_bounds__(32 * 6, 2)
         uint32_t pk[32];
         float2 acc0 = make_float2(0.f, 0.f), acc1 = make_float2(0.f, 0.f);
         if (use_full) {
-          if (__builtin_expect(__all_sync(0xffffffffu, fabsf(m_used) < 4096.f), 1)) {
 #pragma unroll
-            for (int c = 0; c < kCols; c += 4) {
-              const float2 y01 = Ffma2(make_float2(s[c + 0], s[c + 1]), sl2x2, mx2);
-              const float2 y23 = Ffma2(make_float2(s[c + 2], s[c + 3]), sl2x2, mx2);
-              const float2 e01 = make_float2(Ex2(y01.x), Ex2(y01.y));
-              const float2 e23 = make_float2(Ex2(y23.x), Ex2(y23.y));
-              acc0 = Fadd2(acc0, e01);
-              acc1 = Fadd2(acc1, e23);
-              pk[c / 2] = PackOf<E>::Pack2(e01.x, e01.y);
-              pk[c / 2 + 1] = PackOf<E>::Pack2(e23.x, e23.y);
-            }
-          } else {
-            // Large |m_used| fallback: match the masked branch's rounded Fmul2 + Fadd2 so tied
-            // maxima across full and masked tiles receive identical weight.
-#pragma unroll
-            for (int c = 0; c < kCols; c += 4) {
-              const float2 y01 = Fadd2(Fmul2(make_float2(s[c + 0], s[c + 1]), sl2x2), mx2);
-              const float2 y23 = Fadd2(Fmul2(make_float2(s[c + 2], s[c + 3]), sl2x2), mx2);
-              const float2 e01 = make_float2(Ex2(y01.x), Ex2(y01.y));
-              const float2 e23 = make_float2(Ex2(y23.x), Ex2(y23.y));
-              acc0 = Fadd2(acc0, e01);
-              acc1 = Fadd2(acc1, e23);
-              pk[c / 2] = PackOf<E>::Pack2(e01.x, e01.y);
-              pk[c / 2 + 1] = PackOf<E>::Pack2(e23.x, e23.y);
-            }
+          for (int c = 0; c < kCols; c += 4) {
+            const float2 y01 = Ffma2(make_float2(s[c + 0], s[c + 1]), sl2x2, mx2);
+            const float2 y23 = Ffma2(make_float2(s[c + 2], s[c + 3]), sl2x2, mx2);
+            const float2 e01 = make_float2(Ex2(y01.x), Ex2(y01.y));
+            const float2 e23 = make_float2(Ex2(y23.x), Ex2(y23.y));
+            acc0 = Fadd2(acc0, e01);
+            acc1 = Fadd2(acc1, e23);
+            pk[c / 2] = PackOf<E>::Pack2(e01.x, e01.y);
+            pk[c / 2 + 1] = PackOf<E>::Pack2(e23.x, e23.y);
           }
         } else {
 #pragma unroll
@@ -2324,42 +2252,21 @@ __global__ void __launch_bounds__(32 * 6, 2)
           TmemFenceAfterSync();
           const float a = need ? alpha : 1.f;
           const bool clear = need && alpha == 0.f;
-          const int prior_lo = max(bd.lo, kb + Pl::kKeys);
-          const int prior_hi = min(bd.hi, (ti.t1 + 1) * Pl::kKeys - 1);
 #pragma unroll 1
           for (int c = 0; c < kOCols; c += 64) {
             float o[64];
             Ld64(lane_base | (tbase + Pl::kOCol + c), o);
             uint32_t w0[32], w1[32];
             const float2 a2 = make_float2(a, a);
-            uint64_t inf_bits = 0ull;
 #pragma unroll
             for (int x = 0; x < 16; ++x) {
               const float2 p0 = Fmul2(make_float2(o[2 * x], o[2 * x + 1]), a2);
               const float2 p1 = Fmul2(make_float2(o[32 + 2 * x], o[32 + 2 * x + 1]), a2);
-              if (clear) {
-                if (isinf(o[2 * x])) inf_bits |= 1ull << (2 * x);
-                if (isinf(o[2 * x + 1])) inf_bits |= 1ull << (2 * x + 1);
-                if (isinf(o[32 + 2 * x])) inf_bits |= 1ull << (32 + 2 * x);
-                if (isinf(o[32 + 2 * x + 1])) inf_bits |= 1ull << (32 + 2 * x + 1);
-              }
               w0[2 * x] = __float_as_uint((clear && isfinite(o[2 * x])) ? 0.f : p0.x);
               w0[2 * x + 1] = __float_as_uint((clear && isfinite(o[2 * x + 1])) ? 0.f : p0.y);
               w1[2 * x] = __float_as_uint((clear && isfinite(o[32 + 2 * x])) ? 0.f : p1.x);
               w1[2 * x + 1] =
                   __float_as_uint((clear && isfinite(o[32 + 2 * x + 1])) ? 0.f : p1.y);
-            }
-            if (__builtin_expect(inf_bits != 0ull, 0)) {
-              const uint64_t nf_cols = FindPriorNonFiniteVCols<E>(
-                  inf_bits, p, ti.b, ti.kvh, c, prior_lo, prior_hi, false, 0, nullptr);
-              const uint64_t zero_cols = inf_bits & ~nf_cols;
-              if (zero_cols != 0ull) {
-#pragma unroll
-                for (int z = 0; z < 32; ++z) {
-                  if (zero_cols & (1ull << z)) w0[z] = 0u;
-                  if (zero_cols & (1ull << (32 + z))) w1[z] = 0u;
-                }
-              }
             }
             TmemStore32(lane_base | (tbase + Pl::kOCol + c), w0);
             TmemStore32(lane_base | (tbase + Pl::kOCol + c + 32), w1);

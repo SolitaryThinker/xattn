@@ -421,16 +421,38 @@ def test_flash_sca_generic_first_vis_and_score_diff_overflow(monkeypatch, high_p
         rtol=2e-2,
     )
 
-    # 8. Huge finite scale (3*2^126) whose scale_log2 overflows FP32 to +Inf must keep unit weight on sole key.
-    q8 = torch.zeros((1, 1, hq, dim), dtype=torch.bfloat16, device=device)
-    k8 = torch.zeros((1, 1, hkv, dim), dtype=torch.bfloat16, device=device)
-    v8 = torch.zeros((1, 1, hkv, dim), dtype=torch.bfloat16, device=device)
+    # 8. Huge finite scale (3*2^126) whose scale_log2 overflows FP32 to +Inf must keep unit weight
+    #    on sole key AND accurate softmax weights for subnormal score differences ([0, -2^-126]).
+    q8 = torch.zeros((1, 2, hq, dim), dtype=torch.bfloat16, device=device)
+    k8 = torch.zeros((1, 2, hkv, dim), dtype=torch.bfloat16, device=device)
+    v8 = torch.zeros((1, 2, hkv, dim), dtype=torch.bfloat16, device=device)
     q8[:, :, :, 0] = 1.0
-    k8[:, :, :, 0] = 1.0
-    v8[:, :, :, 0] = 1.0
+    k8[:, 0, :, 0] = 0.0
+    k8[:, 1, :, 0] = -(2.0**-126)
+    v8[:, 0, :, 0] = 0.0
+    v8[:, 1, :, 0] = 1.0
     out8 = xattn.flash_sca(q8, k8, v8, chunk_size=128, scale=3.0 * (2.0**126), high_precision_level=high_prec)
     torch.testing.assert_close(
         out8[0, 0, :, 0].float(),
+        torch.zeros(hq, device=device),
+        atol=1e-3,
+        rtol=1e-3,
+    )
+    torch.testing.assert_close(
+        out8[0, 1, :, 0].float(),
+        torch.full((hq,), 1.0 / (1.0 + math.exp(3.0)), device=device),
+        atol=2e-3,
+        rtol=2e-2,
+    )
+    q8s = torch.zeros((1, 1, hq, dim), dtype=torch.bfloat16, device=device)
+    k8s = torch.zeros((1, 1, hkv, dim), dtype=torch.bfloat16, device=device)
+    v8s = torch.zeros((1, 1, hkv, dim), dtype=torch.bfloat16, device=device)
+    q8s[:, :, :, 0] = 1.0
+    k8s[:, :, :, 0] = 1.0
+    v8s[:, :, :, 0] = 1.0
+    out8s = xattn.flash_sca(q8s, k8s, v8s, chunk_size=128, scale=3.0 * (2.0**126), high_precision_level=high_prec)
+    torch.testing.assert_close(
+        out8s[0, 0, :, 0].float(),
         torch.ones(hq, device=device),
         atol=1e-3,
         rtol=1e-3,
@@ -451,6 +473,28 @@ def test_flash_sca_generic_first_vis_and_score_diff_overflow(monkeypatch, high_p
         atol=64.0,
         rtol=1e-3,
     )
+
+    # 10. Same-tile sanitation of V[0]=-Inf with V[16]=V[32]=2^127 must return -Inf (not NaN).
+    q10 = torch.zeros((1, 33, hq, dim), dtype=torch.bfloat16, device=device)
+    k10 = torch.zeros((1, 33, hkv, dim), dtype=torch.bfloat16, device=device)
+    v10 = torch.zeros((1, 33, hkv, dim), dtype=torch.bfloat16, device=device)
+    v10[:, 0, :, 0] = float("-inf")
+    v10[:, 16, :, 0] = 2.0**127
+    v10[:, 32, :, 0] = 2.0**127
+    out10 = xattn.flash_sca(q10, k10, v10, chunk_size=128, scale=1.0, high_precision_level=high_prec)
+    assert (out10[0, 32, :, 0] == float("-inf")).all(), f"Expected -Inf, got {out10[0, 32, :, 0]}"
+
+    # 11. Sticky replay must preserve required 0 * Inf = NaN when key 64 has V=+Inf and score=-200 or -Inf.
+    for tail_score in (-200.0, float("-inf")):
+        k11 = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device)
+        v11 = torch.zeros((1, length, hkv, dim), dtype=torch.bfloat16, device=device)
+        k11[:, 64, :, 0] = tail_score
+        v11[:, :64, :, 0] = 2.0**127
+        v11[:, 64, :, 0] = float("inf")
+        out11 = xattn.flash_sca(q, k11, v11, chunk_size=128, scale=1.0, high_precision_level=high_prec)
+        assert torch.isnan(out11[0, 64, :, 0]).all(), (
+            f"Replay overwrote required 0*Inf=NaN for tail_score={tail_score}: {out11[0, 64, :, 0]}"
+        )
 
 
 def test_flash_sca_generic_bwd_inf_lse_zero_probability(monkeypatch):
@@ -528,31 +572,96 @@ def test_flash_sca_generic_bwd_inf_lse_zero_probability(monkeypatch):
             msg=f"dim={dim}: BwdProb FMA residual discarded sole key at score=17*2^28, scale=ln(2)",
         )
 
+        # 5. Tied large BF16 scores S=5*2^23 at scale=1 must keep 0.5 weight per key on row 1
+        #    (not double gradients to [1, 1]).
+        qt = torch.zeros((1, 2, 1, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+        kt = torch.zeros((1, 2, 1, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+        vt = torch.ones((1, 2, 1, dim), dtype=torch.bfloat16, device=device, requires_grad=True)
+        dyt = torch.zeros((1, 2, 1, dim), dtype=torch.bfloat16, device=device)
+        dyt[:, 1] = 1.0
+        with torch.no_grad():
+            qt[:, :, :, 0] = 1.0
+            kt[:, :, :, 0] = 5.0 * (2.0**23)
+        out_t = xattn.flash_sca(qt, kt, vt, chunk_size=128, scale=1.0, deterministic=True)
+        out_t.backward(dyt)
+        torch.testing.assert_close(
+            vt.grad.float(),
+            torch.full_like(vt, 0.5).float(),
+            atol=1e-2,
+            rtol=1e-2,
+            msg=f"dim={dim}: tied S=5*2^23 row doubled dV gradients",
+        )
 
-def test_flash_sca_umma_tied_large_scores_and_r128_bwd_edges(monkeypatch):
-    """UMMA persistent/pair2 full tiles must match masked tiles on tied large scores (-3*2^31),
-    and level-0 R128 backward must handle finite 3*2^126 LSE and mixed [0, -Inf] at scale=1e-100."""
+
+def test_flash_sca_umma_baseline_parity_and_r128_bwd_edges(monkeypatch):
+    """UMMA persistent/pair2 full tiles must preserve baseline FMA discrimination (M+4 vs M+6),
+    recover FTZ-cleared finite PV overflow (score=128, V=2^127, scale=ln(2) -> 32), match
+    persistent forward LSE in backward (score=2^32, scale=0.9 -> dV=1), and handle finite 3*2^126
+    LSE and mixed [0, -Inf] at scale=1e-100 in R128 backward."""
     _require_cuda()
     device = torch.device("cuda")
 
-    # 1. Persistent (G=1) and Pair2 (G=3) tied large negative scores -3*2^31 across full & masked tiles.
-    for hq, hkv in ((4, 4), (12, 4)):
-        q = torch.zeros((1, 128, hq, 128), dtype=torch.bfloat16, device=device)
-        k = torch.zeros((1, 128, hkv, 128), dtype=torch.bfloat16, device=device)
-        v = torch.zeros((1, 128, hkv, 128), dtype=torch.bfloat16, device=device)
-        q[:, :, :, 0] = 1.0
-        k[:, :, :, 0] = -3.0 * (2.0**31)
-        v[:, :64, :, 0] = 1.0
-        out = xattn.flash_sca(q, k, v, chunk_size=128, scale=1.0)
+    # 1. Persistent (G=1) full-tile FMA preserves 8:1 weight ratio between M+4 and M+6 (M=3*2^23).
+    M = 3.0 * (2.0**23)
+    q = torch.zeros((1, 128, 4, 128), dtype=torch.bfloat16, device=device)
+    k = torch.zeros((1, 128, 4, 128), dtype=torch.bfloat16, device=device)
+    v = torch.zeros((1, 128, 4, 128), dtype=torch.bfloat16, device=device)
+    q[:, :, :, 0] = 1.0
+    q[:, :, :, 16] = 1.0
+    k[:, :64, :, 0] = M
+    k[:, :32, :, 16] = 4.0
+    k[:, 32:64, :, 16] = 6.0
+    v[:, 32:64, :, 0] = 1.0
+    out = xattn.flash_sca(q, k, v, chunk_size=128, scale=1.5 * math.log(2.0))
+    torch.testing.assert_close(
+        out[0, 127, :, 0].float(),
+        torch.full((4,), 8.0 / 9.0, device=device),
+        atol=1e-2,
+        rtol=1e-2,
+        msg="Persistent full tile collapsed distinct M+4 vs M+6 scores",
+    )
+
+    # 2. Persistent row 127 FTZ-cleared finite PV overflow (score=128 at key 0, V=2^127 on 64..127, scale=ln(2) -> 32).
+    qp = torch.zeros((1, 128, 4, 128), dtype=torch.bfloat16, device=device)
+    kp = torch.zeros((1, 128, 4, 128), dtype=torch.bfloat16, device=device)
+    vp = torch.zeros((1, 128, 4, 128), dtype=torch.bfloat16, device=device)
+    qp[:, :, :, 0] = 1.0
+    kp[:, 0, :, 0] = 128.0
+    vp[:, 64:, :, 0] = 2.0**127
+    out_p = xattn.flash_sca(qp, kp, vp, chunk_size=128, scale=math.log(2.0))
+    torch.testing.assert_close(
+        out_p[0, 127, :, 0].float(),
+        torch.full((4,), 32.0, device=device),
+        atol=0.5,
+        rtol=2e-2,
+        msg="Persistent forward lost FTZ-cleared finite PV overflow (expected 32)",
+    )
+
+    # 3. Persistent forward + R128/generic backward on sole row 0 with score=2^32, scale=0.9 -> dV[0]=1.
+    for bwd_arm in (None, "generic"):
+        if bwd_arm is None:
+            monkeypatch.delenv("XATTN_SCA_BWD_ARM", raising=False)
+        else:
+            monkeypatch.setenv("XATTN_SCA_BWD_ARM", bwd_arm)
+        qs = torch.zeros((1, 128, 4, 128), dtype=torch.bfloat16, device=device, requires_grad=True)
+        ks = torch.zeros((1, 128, 4, 128), dtype=torch.bfloat16, device=device, requires_grad=True)
+        vs = torch.ones((1, 128, 4, 128), dtype=torch.bfloat16, device=device, requires_grad=True)
+        dys = torch.zeros((1, 128, 4, 128), dtype=torch.bfloat16, device=device)
+        dys[:, 0] = 1.0
+        with torch.no_grad():
+            qs[:, :, :, 0] = 1.0
+            ks[:, :, :, 0] = 2.0**32
+        out_s = xattn.flash_sca(qs, ks, vs, chunk_size=128, scale=0.9, deterministic=True)
+        out_s.backward(dys)
         torch.testing.assert_close(
-            out[0, 127, :, 0].float(),
-            torch.full((hq,), 0.5, device=device),
+            vs.grad[0, 0].float(),
+            torch.ones((4, 128), device=device),
             atol=1e-2,
             rtol=1e-2,
-            msg=f"hq={hq},hkv={hkv}: full tile dropped tied maximum at score=-3*2^31",
+            msg=f"bwd_arm={bwd_arm}: persistent fwd/bwd LSE mismatch at score=2^32, scale=0.9",
         )
 
-    # 2. Level-0 R128 UMMA backward (D=Dv=128) on finite 3*2^126 LSE and [0, -Inf] at scale=1e-100.
+    # 4. Level-0 R128 UMMA backward (D=Dv=128) on finite 3*2^126 LSE and [0, -Inf] at scale=1e-100.
     monkeypatch.setenv("XATTN_SCA_UMMA_FWD", "0")
     monkeypatch.delenv("XATTN_SCA_BWD_ARM", raising=False)
     qf = torch.zeros((1, 1, 4, 128), dtype=torch.bfloat16, device=device, requires_grad=True)

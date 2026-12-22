@@ -303,18 +303,18 @@ __device__ __forceinline__ float UmmaElemMaxFinite<__nv_bfloat16>() {
 }
 
 // Compute (a - b) * scale_log2 without FP32 subtraction overflow on finite scores,
-// without 0 * +Inf = NaN when scale_log2 overflows for finite scale, and without
-// (-Inf) * 0 = NaN on tiny scales.
-__device__ __forceinline__ float UmmaScaledDiff(float a, float b, float scale_log2) {
+// without 0 * +Inf = NaN or Inf underflow when scale_log2 overflows for finite scale,
+// and without (-Inf) * 0 = NaN on tiny scales.
+__device__ __forceinline__ float UmmaScaledDiff(float a, float b, float scale, float scale_log2) {
   if (a == -INFINITY) return -INFINITY;
   if (a == b && isfinite(a)) return 0.f;
   const float diff = a - b;
-  if (__builtin_expect(isfinite(diff), 1)) {
+  if (__builtin_expect(isfinite(diff) && isfinite(scale_log2), 1)) {
     return diff * scale_log2;
   }
-  if (isfinite(a) && isfinite(b)) {
+  if (isfinite(a) && isfinite(b) && isfinite(scale)) {
     return static_cast<float>((static_cast<double>(a) - static_cast<double>(b)) *
-                              static_cast<double>(scale_log2));
+                              static_cast<double>(scale) * 1.44269504088896340736);
   }
   return (diff == -INFINITY && scale_log2 == 0.f) ? -INFINITY : (diff * scale_log2);
 }
@@ -761,7 +761,7 @@ __global__ void __launch_bounds__(kThreads) ForwardKernel(
     if (tmax > -INFINITY) {
       if (sub) {
         const float mr = fmaxf(m2, tmax);
-        alpha = (m2 == -INFINITY) ? 0.f : exp2f(UmmaScaledDiff(m2, mr, sl2));
+        alpha = (m2 == -INFINITY) ? 0.f : exp2f(UmmaScaledDiff(m2, mr, p.scale, sl2));
         m2 = mr;
       } else {
         const float mn = fmaxf(m2, tmax);
@@ -786,32 +786,15 @@ __global__ void __launch_bounds__(kThreads) ForwardKernel(
     if (__any_sync(0xffffffffu, need_rescale)) {
       const float a = need_rescale ? alpha : 1.f;
       const bool clear = need_rescale && alpha == 0.f;
-      const int prior_lo = max(bd.lo, t0 * kBN);
-      const int prior_hi = min(bd.hi, static_cast<int>(kb) - 1);
-      const int64_t* const kseg_b = seg ? (p.k_segment + b * nt_total) : nullptr;
       for (int c = 0; c < kDv; c += 32) {
         float o[32];
         TmemLoad32(lane_base | (tbase + Plan::kOCol + c), o);
         TmemWaitLd();
         uint32_t ow[32];
-        uint32_t inf_bits = 0u;
 #pragma unroll
         for (int j = 0; j < 32; ++j) {
           const float old = o[j];
-          if (clear && isinf(old)) inf_bits |= 1u << j;
           ow[j] = __float_as_uint((clear && isfinite(old)) ? 0.f : old * a);
-        }
-        if (__builtin_expect(inf_bits != 0u, 0)) {
-          const uint64_t nf_cols = FindPriorNonFiniteVCols<Elem>(
-              static_cast<uint64_t>(inf_bits), p, b, kvh, c, prior_lo, prior_hi,
-              seg, qseg, kseg_b);
-          const uint32_t zero_cols = inf_bits & ~static_cast<uint32_t>(nf_cols);
-          if (zero_cols != 0u) {
-#pragma unroll
-            for (int j = 0; j < 32; ++j) {
-              if (zero_cols & (1u << j)) ow[j] = 0u;
-            }
-          }
         }
         TmemStore32(lane_base | (tbase + Plan::kOCol + c), ow);
       }
@@ -825,11 +808,11 @@ __global__ void __launch_bounds__(kThreads) ForwardKernel(
       for (int c = 0; c < kBN; c += 2) {
         float e0 = 0.f, e1 = 0.f;
         if (live && s[c] != -INFINITY) {
-          e0 = sub ? exp2f(UmmaScaledDiff(s[c], m2, sl2)) : exp2f(__fmul_rn(s[c], sl2) - m2);
+          e0 = sub ? exp2f(UmmaScaledDiff(s[c], m2, p.scale, sl2)) : exp2f(s[c] * sl2 - m2);
         }
         if (live && s[c + 1] != -INFINITY) {
-          e1 = sub ? exp2f(UmmaScaledDiff(s[c + 1], m2, sl2))
-                   : exp2f(__fmul_rn(s[c + 1], sl2) - m2);
+          e1 = sub ? exp2f(UmmaScaledDiff(s[c + 1], m2, p.scale, sl2))
+                   : exp2f(s[c + 1] * sl2 - m2);
         }
         tsum += e0 + e1;
         pv[c >> 1] = ElemTraits<Elem>::Pack2(e0, e1);

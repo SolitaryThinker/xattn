@@ -134,7 +134,7 @@ __global__ __launch_bounds__(256,1) void Core(const __grid_constant__ UmmaLaunch
           masks[blk]=mask;
           TmemLoad32(lane_base|(tb+256+q0),pe[blk]); TmemWaitLd();
           uint32_t packed[16];
-          kvr128::PStageVmInPlace<E>(pe[blk],nl+q0,mask,p.scale,packed);
+          kvr128::PStageVmInPlace<E>(pe[blk],nl+q0,mask,p.scale,p.scale_log2,packed);
           dkpipe::TmemStore16(lane_base|(tb+256+q0),packed);
         }
         TmemWaitSt(); TmemFenceBeforeSync(); __syncthreads(); TmemFenceAfterSync();

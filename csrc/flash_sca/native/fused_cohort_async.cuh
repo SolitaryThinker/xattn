@@ -225,8 +225,8 @@ __global__ __launch_bounds__(352,1) void AsyncCore(
           for(int blk=0;blk<2;++blk) {
             const int q0=(warp/4)*64+blk*32; uint32_t packed[16];
             TmemLoad32(lane_base|(tb+256+q0),pe[blk]); TmemWaitLd();
-            if(full_tile) kvr128::PStageFullInPlace<E>(pe[blk],nl+q0,p.scale,packed);
-            else kvr128::PStageVmInPlace<E>(pe[blk],nl+q0,vm[blk],p.scale,packed);
+            if(full_tile) kvr128::PStageFullInPlace<E>(pe[blk],nl+q0,p.scale,p.scale_log2,packed);
+            else kvr128::PStageVmInPlace<E>(pe[blk],nl+q0,vm[blk],p.scale,p.scale_log2,packed);
             dkpipe::TmemStore16(lane_base|(tb+256+q0),packed);
           }
           TmemWaitSt(); TmemFenceBeforeSync(); dvpipe::MbarArrive(bar(A::PF));
