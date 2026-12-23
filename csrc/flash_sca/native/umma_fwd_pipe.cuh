@@ -2348,6 +2348,7 @@ __global__ void __launch_bounds__(32 * 6, 2)
       for (int s = 0; s < Pl::kPipeSlabsV; ++s) {
         float o[64];
         Ld64(lane_base | (tbase + Pl::kOCol + s * 64), o);
+        bool need_fix = false;
         if (row_in_range) {
           E* const slabrow = stage + s * kSlabElems + row * 64;
           uint4* const chunks = reinterpret_cast<uint4*>(slabrow);
@@ -2357,19 +2358,20 @@ __global__ void __launch_bounds__(32 * 6, 2)
 #pragma unroll
             for (int k = 0; k < 8; ++k) chunks[k ^ swz] = z;
           } else {
+            const uint32_t max_e_bits = UmmaElemMaxFiniteBits<E>();
+            uint32_t max_abits = 0u;
             const float2 inv2 = make_float2(inv, inv);
 #pragma unroll
             for (int x = 0; x < 32; ++x) {
               const float2 m2 = Fmul2(make_float2(o[2 * x], o[2 * x + 1]), inv2);
               o[2 * x] = m2.x;
               o[2 * x + 1] = m2.y;
+              if (vec_v || s * 64 + 2 * x < p.value_dim)
+                max_abits = max(max_abits, __float_as_uint(m2.x) & 0x7fffffffu);
+              if (vec_v || s * 64 + 2 * x + 1 < p.value_dim)
+                max_abits = max(max_abits, __float_as_uint(m2.y) & 0x7fffffffu);
             }
-            if (!nan_row && lsum > 0.f && isfinite(lsum)) {
-              UmmaFixOverflowedO<E, 64, Pl::kKeys, true>(o, p, ti.b, ti.hq, ti.kvh, i, s * 64,
-                                                         bd.lo, bd.hi, false, 0, nullptr, ti.max_lo,
-                                                         ti.min_hi, warp_full_lo, warp_full_hi,
-                                                         rescale_thr, false);
-            }
+            need_fix = !nan_row && lsum > 0.f && isfinite(lsum) && (max_abits > max_e_bits);
             if (vec_v) {
 #pragma unroll
               for (int half = 0; half < 2; ++half) {
@@ -2394,6 +2396,13 @@ __global__ void __launch_bounds__(32 * 6, 2)
               }
             }
           }
+        }
+        if (__builtin_expect(__any_sync(0xffffffffu, need_fix), 0)) {
+          E* const slabrow = stage + s * kSlabElems + row * 64;
+          UmmaFixOverflowedSmemSlab<E, Pl::kKeys, true>(
+              need_fix, slabrow, row & 7, lane_base | (tbase + Pl::kOCol + s * 64), inv,
+              p, ti.b, ti.hq, ti.kvh, i, s * 64, bd.lo, bd.hi, ti.max_lo, ti.min_hi,
+              warp_full_lo, warp_full_hi, rescale_thr);
         }
         FenceProxyAsyncShared();
         NamedSync(kSmBarrierId, Pl::kSmThreads);

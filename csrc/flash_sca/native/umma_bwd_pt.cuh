@@ -276,6 +276,13 @@ __device__ __forceinline__ float2 SubX2(float2 a, float2 b) {
   asm("sub.rn.f32x2 %0, %1, %2;" : "=l"(pr) : "l"(pa), "l"(pb));
   return *reinterpret_cast<float2*>(&pr);
 }
+__device__ __forceinline__ float2 AddX2(float2 a, float2 b) {
+  unsigned long long pa = *reinterpret_cast<unsigned long long*>(&a);
+  unsigned long long pb = *reinterpret_cast<unsigned long long*>(&b);
+  unsigned long long pr;
+  asm("add.rn.f32x2 %0, %1, %2;" : "=l"(pr) : "l"(pa), "l"(pb));
+  return *reinterpret_cast<float2*>(&pr);
+}
 
 // p = visible && isfinite(lse2) ? exp2(fma(s, scale, -lse2)) : 0, two columns at once.
 __device__ __forceinline__ float2 ProbabilityX2(float2 s, float2 lse2, float scale_log2, bool ok0,

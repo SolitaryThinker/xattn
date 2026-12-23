@@ -36,9 +36,10 @@ bool CanLaunchFusedCohort(const UmmaLaunchParams& lp, bool allow_analytic) {
   const int64_t meta_bytes = (p.batch * nkt * nqt + p.batch * nkt * 2 + p.batch * nqt * 2 +
       nqt * p.group * (min_stripes + 2) * persist_slots + 256) * 4LL + 65536LL;
   const int64_t h36_bytes = SCA_H36_FP16_DQ
-      ? (p.batch * p.kv_heads * nkt * 2 * 4LL +
+      ? (p.batch * p.kv_heads * p.total_length * 4LL +
+         ((p.batch * p.kv_heads * nkt * 2 * 4LL + 15LL) / 16LL) * 16LL +
          p.batch * nqt * p.query_heads * 128LL +
-         ((p.batch * nqt * p.query_heads + 15) / 16) * 16LL)
+         ((p.batch * nqt * p.query_heads + 15) / 16) * 16LL + 16LL)
       : 0LL;
   // 512 MiB cap accommodates 131K context across G=3..6 on 288 GiB B300 (with Stripes=1 fallback above).
   const int64_t cap_bytes = 512LL * 1024 * 1024;
@@ -62,7 +63,7 @@ bool CanLaunchFusedCohort(const UmmaLaunchParams& lp, bool allow_analytic) {
 }
 cudaError_t LaunchFusedCohort(const UmmaLaunchParams& lp,const FusedCohortScratch& sc,
                              int b,int hk,cudaStream_t stream) {
-  if((SCA_H36_FP16_DQ && (!sc.h36_shifts || !sc.h36_partials || !sc.h36_do_nf)) || !ValidFusedStripes(sc) || !CanLaunchFusedCohort(lp) || !sc.dq || !sc.pairs || !sc.turns || !sc.counter ||
+  if((SCA_H36_FP16_DQ && (!sc.h36_shifts || !sc.h36_partials || !sc.h36_do_nf || !sc.h36_row_kv || !sc.h36_any_special)) || !ValidFusedStripes(sc) || !CanLaunchFusedCohort(lp) || !sc.dq || !sc.pairs || !sc.turns || !sc.counter ||
      sc.nqt!=lp.params.q_length/128 || sc.nkt!=lp.params.total_length/128 ||
      b<0 || b>=lp.params.batch || hk<0 || hk>=lp.params.kv_heads)
     return cudaErrorInvalidValue;
@@ -80,11 +81,20 @@ cudaError_t LaunchFusedCohort(const UmmaLaunchParams& lp,const FusedCohortScratc
     e=cudaFuncSetAttribute(fused_cohort::K2CoreT<1>,cudaFuncAttributeMaxDynamicSharedMemorySize,
                            fused_cohort::K2Plan::Bytes);
     if(e!=cudaSuccess) return e;
+    e=cudaFuncSetAttribute(fused_cohort::K2CoreSlowT<1>,cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           fused_cohort::K2Plan::Bytes);
+    if(e!=cudaSuccess) return e;
     e=cudaFuncSetAttribute(fused_cohort::K2CoreT<2>,cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           fused_cohort::K2Plan::Bytes);
+    if(e!=cudaSuccess) return e;
+    e=cudaFuncSetAttribute(fused_cohort::K2CoreSlowT<2>,cudaFuncAttributeMaxDynamicSharedMemorySize,
                            fused_cohort::K2Plan::Bytes);
     if(e!=cudaSuccess) return e;
 #endif
     e=cudaFuncSetAttribute(fused_cohort::K2CoreT<SCA_H6_STRIPES>,cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           fused_cohort::K2Plan::Bytes);
+    if(e!=cudaSuccess) return e;
+    e=cudaFuncSetAttribute(fused_cohort::K2CoreSlowT<SCA_H6_STRIPES>,cudaFuncAttributeMaxDynamicSharedMemorySize,
                            fused_cohort::K2Plan::Bytes);
 #elif XATTN_FUSED_ASYNC
     e=cudaFuncSetAttribute(fused_cohort::AsyncCore,cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -101,13 +111,18 @@ cudaError_t LaunchFusedCohort(const UmmaLaunchParams& lp,const FusedCohortScratc
     grid = grid < SCA_H6_CORE_CTAS ? grid : SCA_H6_CORE_CTAS;
 #if SCA_H11_K2
 #if (SCA_H14_ADAPTIVE || SCA_H36_RUNTIME_STRIPES) && !SCA_H14_PERSIST
-  if (sc.stripes == 1)
+  if (sc.stripes == 1) {
     fused_cohort::K2CoreT<1><<<grid,512,fused_cohort::K2Plan::Bytes,stream>>>(lp,sc,b,hk);
-  else if (sc.stripes == 2)
+    fused_cohort::K2CoreSlowT<1><<<grid,512,fused_cohort::K2Plan::Bytes,stream>>>(lp,sc,b,hk);
+  } else if (sc.stripes == 2) {
     fused_cohort::K2CoreT<2><<<grid,512,fused_cohort::K2Plan::Bytes,stream>>>(lp,sc,b,hk);
-  else
+    fused_cohort::K2CoreSlowT<2><<<grid,512,fused_cohort::K2Plan::Bytes,stream>>>(lp,sc,b,hk);
+  } else
 #endif
+  {
     fused_cohort::K2CoreT<SCA_H6_STRIPES><<<grid,512,fused_cohort::K2Plan::Bytes,stream>>>(lp,sc,b,hk);
+    fused_cohort::K2CoreSlowT<SCA_H6_STRIPES><<<grid,512,fused_cohort::K2Plan::Bytes,stream>>>(lp,sc,b,hk);
+  }
 #elif XATTN_FUSED_ASYNC
   fused_cohort::AsyncCore<<<grid,352,fused_cohort::AsyncPlan::Bytes,stream>>>(lp,sc,b,hk);
 #else

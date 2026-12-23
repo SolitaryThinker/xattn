@@ -161,6 +161,17 @@ __device__ __forceinline__ float ElemToFloat<__half>(__half x) {
 }
 
 template <class Elem>
+__device__ __forceinline__ uint16_t ElemToBits16(Elem x);
+template <>
+__device__ __forceinline__ uint16_t ElemToBits16<__nv_bfloat16>(__nv_bfloat16 x) {
+  return __bfloat16_as_ushort(x);
+}
+template <>
+__device__ __forceinline__ uint16_t ElemToBits16<__half>(__half x) {
+  return __half_as_ushort(x);
+}
+
+template <class Elem>
 __device__ __forceinline__ float UnpackBits16(uint16_t bits);
 template <>
 __device__ __forceinline__ float UnpackBits16<__nv_bfloat16>(uint16_t bits) {
@@ -239,23 +250,29 @@ __device__ __forceinline__ const Elem* OrigVRowPtr(const Params& p, int64_t b, i
          kvh * op.head_stride;
 }
 
-// Scan `kSlabs` contiguous 64-col slabs (`kKeys` rows x 128 B each) for non-finite BF16/FP16
-// elements using one full warp (32 lanes). Sanitizes any non-finite element in-place to +0.0
-// so masked 0.0 * NaN / 0.0 * Inf never leaks into clean rows during tcgen05.mma, and returns
-// the per-key bitmask of keys that had non-finite elements (for exact post-MMA fixup).
+template <class Elem>
+__device__ __noinline__ static void SanitizeVRowCold(uint4* row, int lane) {
+#pragma unroll 1
+  for (int u = 0; u < 8; ++u) {
+    const int idx = (u + lane) & 7;
+    row[idx] = SanitizeNonFiniteU4<Elem>(row[idx]);
+  }
+}
+
+// Out-of-line core of WarpScanSanitizeV returning {mask0, mask1} by value so callers keep
+// compact I-cache footprints and zero local-memory spills.
 template <class Elem, int kKeys, int kSlabs>
-__device__ __forceinline__ bool WarpScanSanitizeV(unsigned char* sv_stage, int lane,
-                                                  uint64_t (&out_mask)[2]) {
+__device__ __noinline__ static ulonglong2 WarpScanSanitizeVOut(unsigned char* sv_stage, int lane) {
   static_assert(kKeys == 64 || kKeys == 128, "kKeys must be 64 or 128");
   constexpr int kSlabBytes = kKeys * 128;
-  bool any_sanitized = false;
-  out_mask[0] = 0ull;
-  out_mask[1] = 0ull;
-#pragma unroll
+  uint64_t m0 = 0ull;
+  uint64_t m1 = 0ull;
+  uint32_t any_san = 0u;
+#pragma unroll 1
   for (int kh = 0; kh < kKeys / 32; ++kh) {
     const int key = kh * 32 + lane;
     uint32_t key_nf = 0u;
-#pragma unroll
+#pragma unroll 1
     for (int sl = 0; sl < kSlabs; ++sl) {
       uint4* const row = reinterpret_cast<uint4*>(sv_stage + sl * kSlabBytes + key * 128);
       uint32_t slab_nf = 0u;
@@ -266,29 +283,38 @@ __device__ __forceinline__ bool WarpScanSanitizeV(unsigned char* sv_stage, int l
         slab_nf |= NonFiniteMask2<Elem>(v.x) | NonFiniteMask2<Elem>(v.y) |
                    NonFiniteMask2<Elem>(v.z) | NonFiniteMask2<Elem>(v.w);
       }
-      if (slab_nf != 0u) {
+      if (__builtin_expect(slab_nf != 0u, 0)) {
         key_nf |= slab_nf;
-#pragma unroll
-        for (int u = 0; u < 8; ++u) {
-          const int idx = (u + lane) & 7;
-          row[idx] = SanitizeNonFiniteU4<Elem>(row[idx]);
-        }
+        SanitizeVRowCold<Elem>(row, lane);
       }
     }
     const uint32_t ballot = __ballot_sync(0xffffffffu, key_nf != 0u);
-    if (ballot != 0u) {
-      any_sanitized = true;
-      if (kh == 0) out_mask[0] |= static_cast<uint64_t>(ballot);
-      else if (kh == 1) out_mask[0] |= static_cast<uint64_t>(ballot) << 32;
-      else if (kh == 2) out_mask[1] |= static_cast<uint64_t>(ballot);
-      else out_mask[1] |= static_cast<uint64_t>(ballot) << 32;
+    if (__builtin_expect(ballot != 0u, 0)) {
+      any_san = 1u;
+      if (kh == 0) m0 |= static_cast<uint64_t>(ballot);
+      else if (kh == 1) m0 |= static_cast<uint64_t>(ballot) << 32;
+      else if (kh == 2) m1 |= static_cast<uint64_t>(ballot);
+      else m1 |= static_cast<uint64_t>(ballot) << 32;
     }
   }
-  if (any_sanitized) {
+  if (__builtin_expect(any_san != 0u, 0)) {
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   }
   __syncwarp();
-  return any_sanitized;
+  return make_ulonglong2(m0, m1);
+}
+
+// Scan `kSlabs` contiguous 64-col slabs (`kKeys` rows x 128 B each) for non-finite BF16/FP16
+// elements using one full warp (32 lanes). Sanitizes any non-finite element in-place to +0.0
+// so masked 0.0 * NaN / 0.0 * Inf never leaks into clean rows during tcgen05.mma, and returns
+// the per-key bitmask of keys that had non-finite elements (for exact post-MMA fixup).
+template <class Elem, int kKeys, int kSlabs>
+__device__ __forceinline__ bool WarpScanSanitizeV(unsigned char* sv_stage, int lane,
+                                                  uint64_t (&out_mask)[2]) {
+  const ulonglong2 res = WarpScanSanitizeVOut<Elem, kKeys, kSlabs>(sv_stage, lane);
+  out_mask[0] = res.x;
+  out_mask[1] = res.y;
+  return (res.x | res.y) != 0ull;
 }
 
 template <class E>
@@ -302,6 +328,26 @@ __device__ __forceinline__ float UmmaElemMaxFinite<__nv_bfloat16>() {
   return __int_as_float(0x7f7f0000);
 }
 
+template <class E>
+__device__ __forceinline__ uint32_t UmmaElemMaxFiniteBits();
+template <>
+__device__ __forceinline__ uint32_t UmmaElemMaxFiniteBits<__half>() {
+  return 0x477fe000u;
+}
+template <>
+__device__ __forceinline__ uint32_t UmmaElemMaxFiniteBits<__nv_bfloat16>() {
+  return 0x7f7f0000u;
+}
+
+__device__ __noinline__ static float UmmaScaledDiffCold(float a, float b, float scale, float scale_log2,
+                                                 float diff) {
+  if (isfinite(a) && isfinite(b) && isfinite(scale)) {
+    return static_cast<float>((static_cast<double>(a) - static_cast<double>(b)) *
+                              static_cast<double>(scale) * 1.44269504088896340736);
+  }
+  return (diff == -INFINITY && scale_log2 == 0.f) ? -INFINITY : (diff * scale_log2);
+}
+
 // Compute (a - b) * scale_log2 without FP32 subtraction overflow on finite scores,
 // without 0 * +Inf = NaN or Inf underflow when scale_log2 overflows for finite scale,
 // and without (-Inf) * 0 = NaN on tiny scales.
@@ -312,24 +358,15 @@ __device__ __forceinline__ float UmmaScaledDiff(float a, float b, float scale, f
   if (__builtin_expect(isfinite(diff) && isfinite(scale_log2), 1)) {
     return diff * scale_log2;
   }
-  if (isfinite(a) && isfinite(b) && isfinite(scale)) {
-    return static_cast<float>((static_cast<double>(a) - static_cast<double>(b)) *
-                              static_cast<double>(scale) * 1.44269504088896340736);
-  }
-  return (diff == -INFINITY && scale_log2 == 0.f) ? -INFINITY : (diff * scale_log2);
+  return UmmaScaledDiffCold(a, b, scale, scale_log2, diff);
 }
 
 // Cold helper scanning visible V rows in [lo, hi] for columns in `cand_bits`.
-// Returns bitmask of columns with any non-finite V (`nf_cols`) and writes the
-// subset containing an explicit NaN (`*out_nan_cols`) in the same pass.
-// Non-NaN candidate outputs (`cand_bits & ~nan_o`) stop searching as soon as
-// any non-finite V is found; NaN candidate outputs (`nan_o`) stop as soon as
-// an explicit V=NaN is found so admitted V=NaN columns bypass QK replay.
+// Returns {nf_cols, nan_cols} by value (zero local-memory spills in caller).
 template <class E>
-__device__ __forceinline__ uint64_t FindNonFiniteAndNaNVCols(
+__device__ __noinline__ static ulonglong2 UmmaScanVisibleVCols(
     uint64_t cand_bits, uint64_t nan_o, const Params& p, int64_t b, int64_t kvh,
-    int col_base, int lo, int hi, bool seg, int64_t q_seg, const int64_t* kseg_b,
-    uint64_t* out_nan_cols) {
+    int col_base, int lo, int hi, bool seg, int64_t q_seg, const int64_t* kseg_b) {
   uint64_t nf_cols = 0ull;
   uint64_t nan_cols = 0ull;
   uint64_t done_cols = 0ull;
@@ -354,8 +391,7 @@ __device__ __forceinline__ uint64_t FindNonFiniteAndNaNVCols(
     }
     done_cols = (nf_cols & ~nan_o) | nan_cols;
   }
-  *out_nan_cols = nan_cols;
-  return nf_cols;
+  return make_ulonglong2(nf_cols, nan_cols);
 }
 
 template <class Elem>
@@ -390,39 +426,15 @@ __device__ __forceinline__ float UmmaFastExp2(float x) {
   return out;
 }
 
-// Cold FP64 recovery for finite PV accumulator overflow, store-range overflow, or
-// spurious NaN caused by sanitized non-finite V (finite PV overflow combining with
-// admitted +-Inf, or FP16 packed +Inf weight multiplying sanitized 0).
-// Walks keys in the caller kernel's exact kKeys-aligned tile order (ascending or
-// descending), skips admitted V=NaN columns immediately, and matches the issuing
-// tile's exact level-0 (FMA vs split multiply-add) or subtract-before-scale exponent
-// arithmetic for admitted non-finite V zero-weight checks.
-template <class E, int kN, int kKeys = 64, bool kDescending = false, bool kAlwaysFma = false>
-__device__ __forceinline__ void UmmaFixOverflowedO(
-    float (&o)[kN], const Params& p, int64_t b, int64_t hq, int64_t kvh, int64_t row,
-    int col_base, int lo, int hi, bool seg, int64_t q_seg, const int64_t* kseg_b,
-    int cta_full_lo = 0x7fffffff, int cta_full_hi = -1,
-    int warp_full_lo = 0x7fffffff, int warp_full_hi = -1,
-    float rescale_thr = 0.f, bool sub = false) {
-  const float max_e = UmmaElemMaxFinite<E>();
-  uint64_t nf_o = 0ull;
-  uint64_t nan_o = 0ull;
-#pragma unroll
-  for (int x = 0; x < kN; ++x) {
-    if (col_base + x < p.value_dim && (!isfinite(o[x]) || fabsf(o[x]) > max_e)) {
-      nf_o |= 1ull << x;
-      if (isnan(o[x])) nan_o |= 1ull << x;
-    }
-  }
-  if (__builtin_expect(nf_o == 0ull, 1)) return;
-  uint64_t nan_v = 0ull;
-  const uint64_t nf_v = FindNonFiniteAndNaNVCols<E>(
-      nf_o, nan_o, p, b, kvh, col_base, lo, hi, seg, q_seg, kseg_b, &nan_v);
-  uint64_t fix = (nf_o & ~nf_v) | (nf_v & ~nan_v & nan_o);
-  if (fix == 0ull) return;
-  const int lo_c = max(lo, 0);
-  const int hi_c = min(hi, static_cast<int>(p.total_length) - 1);
-  if (lo_c > hi_c) return;
+// Cold FP64 recovery for a single overflowed/spurious-NaN output column `col`.
+// Kept strictly out-of-line so calling kernels execute 0 unconditional FP64 ops and keep
+// compact L1 I-cache footprints without spilling the caller's register array `o[]`.
+template <class E, int kKeys = 64, bool kDescending = false, bool kAlwaysFma = false>
+__device__ __noinline__ static float UmmaRecoverOverflowCols(
+    const Params& p, int64_t b, int64_t hq, int64_t kvh, int64_t row, int col,
+    int lo_c, int hi_c, bool seg, int64_t q_seg, const int64_t* kseg_b,
+    int cta_full_lo, int cta_full_hi, int warp_full_lo, int warp_full_hi,
+    float rescale_thr, bool sub) {
   const int t_lo = lo_c / kKeys;
   const int t_hi = hi_c / kKeys;
   const int t_start = kDescending ? t_hi : t_lo;
@@ -432,145 +444,247 @@ __device__ __forceinline__ void UmmaFixOverflowedO(
                         hq * p.q.head_stride + row * p.q.row_stride;
   const float sl2 = p.scale_log2;
   const double scale_d = static_cast<double>(p.scale);
-  while (fix != 0ull) {
-    const int idx = __ffsll(static_cast<long long>(fix)) - 1;
-    fix &= fix - 1ull;
-    const int col = col_base + idx;
-    bool first_vis = true;
-    float running_m = -INFINITY;
-    bool has_nf_acc = false;
-    bool forced_nan = false;
-    bool has_m = false;
-    double m_d = 0.0;
-    double num = 0.0;
-    double den = 0.0;
-    for (int t = t_start; t != t_end && !forced_nan; t += t_step) {
-      const int kb = t * kKeys;
-      const int k_lo = max(lo_c, kb);
-      const int k_hi = min(hi_c, kb + kKeys - 1);
-      const bool tile_is_full =
-          kAlwaysFma || (!seg && ((kb >= cta_full_lo && kb + kKeys - 1 <= cta_full_hi) ||
-                                  (kb >= warp_full_lo && kb + kKeys - 1 <= warp_full_hi)));
-      bool has_tile_max = false;
-      float tile_m = -INFINITY;
-      for (int k = k_lo; k <= k_hi; ++k) {
-        if (seg && kseg_b[k] != q_seg) continue;
-        const E* const krow = OrigKRowPtr<E>(p, b, kvh, k);
-        const E* const vrow = OrigVRowPtr<E>(p, b, kvh, k);
-        if (krow == nullptr || vrow == nullptr) continue;
-        float dot = 0.f;
-        for (int d = 0; d < p.qk_dim; ++d) {
-          dot = fmaf(ElemToFloat<E>(qrow[d]), ElemToFloat<E>(krow[d]), dot);
-        }
-        const float v_f = ElemToFloat<E>(vrow[col]);
-        if (isnan(dot) || isnan(v_f)) {
-          forced_nan = true;
-          break;
-        }
-        if (dot == -INFINITY) {
-          if (!isfinite(v_f)) {
-            forced_nan = true;
-            break;
-          }
-          continue;
-        }
-        const float key_m = sub ? dot : __fmul_rn(dot, sl2);
-        if (key_m == -INFINITY) {
-          if (!isfinite(v_f)) {
-            forced_nan = true;
-            break;
-          }
-          continue;
-        }
-        tile_m = has_tile_max ? fmaxf(tile_m, key_m) : key_m;
-        has_tile_max = true;
+  bool first_vis = true;
+  float running_m = -INFINITY;
+  bool has_nf_acc = false;
+  bool forced_nan = false;
+  bool has_m = false;
+  double m_d = 0.0;
+  double num = 0.0;
+  double den = 0.0;
+  for (int t = t_start; t != t_end && !forced_nan; t += t_step) {
+    const int kb = t * kKeys;
+    const int k_lo = max(lo_c, kb);
+    const int k_hi = min(hi_c, kb + kKeys - 1);
+    const bool tile_is_full =
+        kAlwaysFma || (!seg && ((kb >= cta_full_lo && kb + kKeys - 1 <= cta_full_hi) ||
+                                (kb >= warp_full_lo && kb + kKeys - 1 <= warp_full_hi)));
+    bool has_tile_max = false;
+    float tile_m = -INFINITY;
+    for (int k = k_lo; k <= k_hi; ++k) {
+      if (seg && kseg_b[k] != q_seg) continue;
+      const E* const krow = OrigKRowPtr<E>(p, b, kvh, k);
+      const E* const vrow = OrigVRowPtr<E>(p, b, kvh, k);
+      if (krow == nullptr || vrow == nullptr) continue;
+      float dot = 0.f;
+      for (int d = 0; d < p.qk_dim; ++d) {
+        dot = fmaf(ElemToFloat<E>(qrow[d]), ElemToFloat<E>(krow[d]), dot);
       }
-      if (forced_nan || !has_tile_max) continue;
-      float new_m;
-      float corr_fp32;
-      if (sub) {
-        new_m = first_vis ? tile_m : fmaxf(running_m, tile_m);
-        corr_fp32 = first_vis ? 1.f
-                              : UmmaFastExp2(UmmaScaledDiff(running_m, new_m, p.scale, sl2));
-      } else {
-        const bool need = !first_vis && (tile_m > running_m + rescale_thr);
-        new_m = (first_vis || need) ? tile_m : running_m;
-        corr_fp32 = need ? UmmaFastExp2(running_m - tile_m) : 1.f;
-      }
-      if (!first_vis && has_nf_acc && corr_fp32 == 0.f) {
+      const float v_f = ElemToFloat<E>(vrow[col]);
+      if (isnan(dot) || isnan(v_f)) {
         forced_nan = true;
         break;
       }
-      for (int k = k_lo; k <= k_hi; ++k) {
-        if (seg && kseg_b[k] != q_seg) continue;
-        const E* const krow = OrigKRowPtr<E>(p, b, kvh, k);
-        const E* const vrow = OrigVRowPtr<E>(p, b, kvh, k);
-        if (krow == nullptr || vrow == nullptr) continue;
-        float dot = 0.f;
-        for (int d = 0; d < p.qk_dim; ++d) {
-          dot = fmaf(ElemToFloat<E>(qrow[d]), ElemToFloat<E>(krow[d]), dot);
+      if (dot == -INFINITY) {
+        if (!isfinite(v_f)) {
+          forced_nan = true;
+          break;
         }
-        if (dot == -INFINITY) continue;
-        const float v_f = ElemToFloat<E>(vrow[col]);
-        bool add_inf_term = false;
-        double inf_term = 0.0;
-        if (!sub) {
-          const float y = tile_is_full ? fmaf(dot, sl2, -new_m) : (__fmul_rn(dot, sl2) - new_m);
-          const float p_fwd = UmmaElemRound<E>(UmmaFastExp2(y));
-          if (isnan(p_fwd)) {
-            forced_nan = true;
-            break;
-          }
-          if (!isfinite(v_f)) {
-            if (p_fwd == 0.f) {
-              forced_nan = true;
-              break;
-            }
-            has_nf_acc = true;
-            add_inf_term = true;
-            inf_term = static_cast<double>(v_f);
-          } else if (isinf(p_fwd)) {
-            if (v_f == 0.f) {
-              forced_nan = true;
-              break;
-            }
-            has_nf_acc = true;
-            add_inf_term = true;
-            inf_term = (v_f > 0.f) ? static_cast<double>(INFINITY) : static_cast<double>(-INFINITY);
-          }
-        } else if (!isfinite(v_f)) {
-          const float p_fwd =
-              UmmaElemRound<E>(UmmaFastExp2(UmmaScaledDiff(dot, new_m, p.scale, sl2)));
-          if (p_fwd == 0.f || isnan(p_fwd)) {
+        continue;
+      }
+      const float key_m = sub ? dot : __fmul_rn(dot, sl2);
+      if (key_m == -INFINITY) {
+        if (!isfinite(v_f)) {
+          forced_nan = true;
+          break;
+        }
+        continue;
+      }
+      tile_m = has_tile_max ? fmaxf(tile_m, key_m) : key_m;
+      has_tile_max = true;
+    }
+    if (forced_nan || !has_tile_max) continue;
+    float new_m;
+    float corr_fp32;
+    if (sub) {
+      new_m = first_vis ? tile_m : fmaxf(running_m, tile_m);
+      corr_fp32 = first_vis ? 1.f
+                            : UmmaFastExp2(UmmaScaledDiff(running_m, new_m, p.scale, sl2));
+    } else {
+      const bool need = !first_vis && (tile_m > running_m + rescale_thr);
+      new_m = (first_vis || need) ? tile_m : running_m;
+      corr_fp32 = need ? UmmaFastExp2(running_m - tile_m) : 1.f;
+    }
+    if (!first_vis && has_nf_acc && corr_fp32 == 0.f) {
+      forced_nan = true;
+      break;
+    }
+    for (int k = k_lo; k <= k_hi; ++k) {
+      if (seg && kseg_b[k] != q_seg) continue;
+      const E* const krow = OrigKRowPtr<E>(p, b, kvh, k);
+      const E* const vrow = OrigVRowPtr<E>(p, b, kvh, k);
+      if (krow == nullptr || vrow == nullptr) continue;
+      float dot = 0.f;
+      for (int d = 0; d < p.qk_dim; ++d) {
+        dot = fmaf(ElemToFloat<E>(qrow[d]), ElemToFloat<E>(krow[d]), dot);
+      }
+      if (dot == -INFINITY) continue;
+      const float v_f = ElemToFloat<E>(vrow[col]);
+      bool add_inf_term = false;
+      double inf_term = 0.0;
+      if (!sub) {
+        const float y = tile_is_full ? fmaf(dot, sl2, -new_m) : (__fmul_rn(dot, sl2) - new_m);
+        const float p_fwd = UmmaElemRound<E>(UmmaFastExp2(y));
+        if (isnan(p_fwd)) {
+          forced_nan = true;
+          break;
+        }
+        if (!isfinite(v_f)) {
+          if (p_fwd == 0.f) {
             forced_nan = true;
             break;
           }
           has_nf_acc = true;
           add_inf_term = true;
           inf_term = static_cast<double>(v_f);
-        }
-        const double dot_d = static_cast<double>(dot);
-        if (!has_m || ((scale_d >= 0.0) ? (dot_d > m_d) : (dot_d < m_d))) {
-          if (has_m) {
-            const double corr = exp((m_d - dot_d) * scale_d);
-            if (isfinite(num) || corr > 0.0) num *= corr;
-            den *= corr;
+        } else if (isinf(p_fwd)) {
+          if (v_f == 0.f) {
+            forced_nan = true;
+            break;
           }
-          m_d = dot_d;
-          has_m = true;
+          has_nf_acc = true;
+          add_inf_term = true;
+          inf_term = (v_f > 0.f) ? static_cast<double>(INFINITY) : static_cast<double>(-INFINITY);
         }
-        const double p_d = (dot_d == m_d) ? 1.0 : exp((dot_d - m_d) * scale_d);
-        // For admitted +-Inf V (or packed +Inf weight with non-zero V) once issuing-tile
-        // zero-product checks pass, add +-Inf directly so FP64 underflow on large raw score
-        // differences cannot reintroduce 0 * Inf = NaN.
-        num += add_inf_term ? inf_term : (p_d * static_cast<double>(v_f));
-        den += p_d;
+      } else if (!isfinite(v_f)) {
+        const float p_fwd =
+            UmmaElemRound<E>(UmmaFastExp2(UmmaScaledDiff(dot, new_m, p.scale, sl2)));
+        if (p_fwd == 0.f || isnan(p_fwd)) {
+          forced_nan = true;
+          break;
+        }
+        has_nf_acc = true;
+        add_inf_term = true;
+        inf_term = static_cast<double>(v_f);
       }
-      running_m = new_m;
-      first_vis = false;
+      const double dot_d = static_cast<double>(dot);
+      if (!has_m || ((scale_d >= 0.0) ? (dot_d > m_d) : (dot_d < m_d))) {
+        if (has_m) {
+          const double corr = exp((m_d - dot_d) * scale_d);
+          if (isfinite(num) || corr > 0.0) num *= corr;
+          den *= corr;
+        }
+        m_d = dot_d;
+        has_m = true;
+      }
+      const double p_d = (dot_d == m_d) ? 1.0 : exp((dot_d - m_d) * scale_d);
+      num += add_inf_term ? inf_term : (p_d * static_cast<double>(v_f));
+      den += p_d;
     }
-    const float val = forced_nan ? __int_as_float(0x7fc00000)
-                                 : (den > 0.0 ? static_cast<float>(num / den) : 0.f);
+    running_m = new_m;
+    first_vis = false;
+  }
+  return forced_nan ? __int_as_float(0x7fc00000)
+                    : (den > 0.0 ? static_cast<float>(num / den) : 0.f);
+}
+
+__device__ __forceinline__ float UmmaTmemLoad1(uint32_t addr) {
+#if XATTN_UMMA_DEVICE_ASM
+  uint32_t r;
+  asm volatile(
+      "tcgen05.ld.sync.aligned.32x32b.x1.b32 {%0}, [%1];\n\t"
+      "tcgen05.wait::ld.sync.aligned;"
+      : "=r"(r)
+      : "r"(addr)
+      : "memory");
+  return __uint_as_float(r);
+#else
+  (void)addr;
+  return 0.f;
+#endif
+}
+
+// Warp-uniform cold SMEM slab fixup for 64-col epilogues (PipeForwardPair2Kernel and
+// PipeForwardPersistentKernel). Runs AFTER o[0..63] has been written to swizzled SMEM `slabrow`
+// (so all 64 caller O registers are dead -> STACK:0 LOCAL:0!) and patches only columns that need
+// FP64 overflow/NaN recovery by re-reading exact FP32 O from TMEM via x1 loads.
+template <class E, int kKeys = 64, bool kDescending = true>
+__device__ __noinline__ static void UmmaFixOverflowedSmemSlab(
+    bool need_fix, E* slabrow, int swz, uint32_t tmem_o_base, float inv,
+    const Params& p, int64_t b, int64_t hq, int64_t kvh, int64_t row,
+    int col_base, int lo, int hi, int cta_full_lo, int cta_full_hi,
+    int warp_full_lo, int warp_full_hi, float rescale_thr) {
+  const uint32_t max_e_bits = UmmaElemMaxFiniteBits<E>();
+  uint64_t nf_o = 0ull;
+  uint64_t nan_o = 0ull;
+#pragma unroll 1
+  for (int x = 0; x < 64; ++x) {
+    const float raw_o = UmmaTmemLoad1(tmem_o_base + static_cast<uint32_t>(x));
+    if (need_fix && col_base + x < p.value_dim) {
+      const float ox = __fmul_rn(raw_o, inv);
+      const uint32_t ab = __float_as_uint(ox) & 0x7fffffffu;
+      if (ab > max_e_bits) {
+        nf_o |= 1ull << x;
+        if (ab > 0x7f800000u) nan_o |= 1ull << x;
+      }
+    }
+  }
+  if (!need_fix || nf_o == 0ull) return;
+  const ulonglong2 v_scan = UmmaScanVisibleVCols<E>(
+      nf_o, nan_o, p, b, kvh, col_base, lo, hi, false, 0, nullptr);
+  const uint64_t nf_v = v_scan.x;
+  const uint64_t nan_v = v_scan.y;
+  uint64_t fix = (nf_o & ~nf_v) | (nf_v & ~nan_v & nan_o);
+  if (fix == 0ull) return;
+  const int lo_c = max(lo, 0);
+  const int hi_c = min(hi, static_cast<int>(p.total_length) - 1);
+  if (lo_c > hi_c) return;
+  while (fix != 0ull) {
+    const int idx = __ffsll(static_cast<long long>(fix)) - 1;
+    fix &= fix - 1ull;
+    const float val = UmmaRecoverOverflowCols<E, kKeys, kDescending, false>(
+        p, b, hq, kvh, row, col_base + idx, lo_c, hi_c, false, 0, nullptr,
+        cta_full_lo, cta_full_hi, warp_full_lo, warp_full_hi, rescale_thr, false);
+    slabrow[(((idx >> 3) ^ swz) << 3) | (idx & 7)] = ElemTraits<E>::From(val);
+  }
+}
+
+// Fast-path overflow/NaN guard on register tile `o[0..kN-1]`: executes a pure-integer max-abs
+// check with 0 FP64 ops on finite in-range outputs and calls __noinline__ recovery only when
+// an output column overflows `E` or is non-finite.
+template <class E, int kN, int kKeys = 64, bool kDescending = false, bool kAlwaysFma = false>
+__device__ __forceinline__ void UmmaFixOverflowedO(
+    float (&o)[kN], const Params& p, int64_t b, int64_t hq, int64_t kvh, int64_t row,
+    int col_base, int lo, int hi, bool seg, int64_t q_seg, const int64_t* kseg_b,
+    int cta_full_lo = 0x7fffffff, int cta_full_hi = -1,
+    int warp_full_lo = 0x7fffffff, int warp_full_hi = -1,
+    float rescale_thr = 0.f, bool sub = false) {
+  const uint32_t max_e_bits = UmmaElemMaxFiniteBits<E>();
+  uint32_t max_abits = 0u;
+#pragma unroll
+  for (int x = 0; x < kN; ++x) {
+    if (col_base + x < p.value_dim) {
+      max_abits = max(max_abits, __float_as_uint(o[x]) & 0x7fffffffu);
+    }
+  }
+  if (__builtin_expect(max_abits <= max_e_bits, 1)) return;
+  uint64_t nf_o = 0ull;
+  uint64_t nan_o = 0ull;
+#pragma unroll
+  for (int x = 0; x < kN; ++x) {
+    if (col_base + x < p.value_dim) {
+      const uint32_t ab = __float_as_uint(o[x]) & 0x7fffffffu;
+      if (ab > max_e_bits) {
+        nf_o |= 1ull << x;
+        if (ab > 0x7f800000u) nan_o |= 1ull << x;
+      }
+    }
+  }
+  const ulonglong2 v_scan = UmmaScanVisibleVCols<E>(
+      nf_o, nan_o, p, b, kvh, col_base, lo, hi, seg, q_seg, kseg_b);
+  const uint64_t nf_v = v_scan.x;
+  const uint64_t nan_v = v_scan.y;
+  uint64_t fix = (nf_o & ~nf_v) | (nf_v & ~nan_v & nan_o);
+  if (fix == 0ull) return;
+  const int lo_c = max(lo, 0);
+  const int hi_c = min(hi, static_cast<int>(p.total_length) - 1);
+  if (lo_c > hi_c) return;
+  while (fix != 0ull) {
+    const int idx = __ffsll(static_cast<long long>(fix)) - 1;
+    fix &= fix - 1ull;
+    const float val = UmmaRecoverOverflowCols<E, kKeys, kDescending, kAlwaysFma>(
+        p, b, hq, kvh, row, col_base + idx, lo_c, hi_c, seg, q_seg, kseg_b,
+        cta_full_lo, cta_full_hi, warp_full_lo, warp_full_hi, rescale_thr, sub);
 #pragma unroll
     for (int z = 0; z < kN; ++z) {
       if (z == idx) o[z] = val;

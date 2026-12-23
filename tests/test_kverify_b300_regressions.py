@@ -1463,3 +1463,107 @@ def test_native_causal_reader_neginf_prefix_and_max_finite_bf16():
     )
     assert torch.isfinite(out_m[0, 1]).all(), f"Max-finite BF16 numerator overflowed: {out_m[0, 1, 0, :4]}"
     assert torch.equal(_bf16_bits(out_m[0, 1]), _bf16_bits(v_m[0, 1]))
+
+
+def test_flash_sca_pair2_bf16_fma_pv_overflow_and_disjoint_bos_isolation():
+    """Pair2 BF16 finite-V FMA-residual PV overflow must recover and stay invariant across disjoint BOS."""
+    _require_cuda()
+    device = torch.device("cuda")
+    B, L, Hq, Hkv, D = 1, 256, 8, 4, 128
+    scale = (1.0 + 2.0**-23) / 1.4426950408889634
+    q = torch.zeros((B, L, Hq, D), dtype=torch.bfloat16, device=device)
+    k = torch.zeros((B, L, Hkv, D), dtype=torch.bfloat16, device=device)
+    v = torch.zeros((B, L, Hkv, D), dtype=torch.bfloat16, device=device)
+    q[:, :, :, 0] = 1.0
+    k[:, 0:2, :, 0] = 5.0 * (2.0**29)
+    v[:, 0:2, :, 0] = 2.0**63
+    bos = _make_bos_mask(B, [128, 128], device)
+
+    out_clean = xattn.flash_sca(q, k, v, chunk_size=128, scale=scale, bos_mask=bos)
+    assert torch.isfinite(out_clean[0, 127, :, 0]).all(), (
+        f"Pair2 BF16 FMA-residual PV overflow stayed non-finite: {out_clean[0, 127, :, 0]}"
+    )
+    torch.testing.assert_close(
+        out_clean[0, 127, :, 0].float(),
+        torch.full((Hq,), 2.0**63, device=device),
+        atol=0.0,
+        rtol=2e-2,
+    )
+
+    v_poison = v.clone()
+    v_poison[:, 128, :, 0] = float("nan")
+    out_poison = xattn.flash_sca(q, k, v_poison, chunk_size=128, scale=scale, bos_mask=bos)
+    assert torch.equal(_bf16_bits(out_clean[0, :128]), _bf16_bits(out_poison[0, :128])), (
+        "Disjoint BOS segment V=NaN changed segment 0 Pair2 output"
+    )
+
+
+def test_flash_sca_pair2_fp16_prepack_range_recovery():
+    """Pair2 FP16 pre-pack overflow in (65504, 65520) must trigger FP64 replay and preserve cross-BOS isolation."""
+    _require_cuda()
+    device = torch.device("cuda")
+    B, L, Hq, Hkv, D = 1, 256, 8, 4, 128
+    scale = (2048.0 + 2.0**-12) / 1.4426950408889634
+    q = torch.zeros((B, L, Hq, D), dtype=torch.float16, device=device)
+    k = torch.zeros((B, L, Hkv, D), dtype=torch.float16, device=device)
+    v = torch.zeros((B, L, Hkv, D), dtype=torch.float16, device=device)
+    q[:, :, :, 0] = 1.0
+    k[:, 0:3, :, 0] = 11.0
+    v[:, 0, :, 0] = 65472.0
+    v[:, 1, :, 0] = 65472.0
+    v[:, 2, :, 0] = 65504.0
+    bos = _make_bos_mask(B, [128, 128], device)
+
+    expected = torch.full((Hq,), 65472.0, dtype=torch.float16, device=device)
+    # Note: V values >= 32768 select PipeForwardPair2SlowKernel directly via ScanVHasNonFiniteKernel,
+    # validating the pre-pack FP32 range check on the slow epilogue (fast->slow replay is covered by
+    # test_flash_sca_pair2_bf16_fma_pv_overflow_and_disjoint_bos_isolation).
+    out_clean = xattn.flash_sca(q, k, v, chunk_size=128, scale=scale, bos_mask=bos)
+    assert torch.equal(out_clean[0, 127, :, 0], expected), (
+        f"Expected FP64-replayed 65472 on clean-seg1 slow route, got {out_clean[0, 127, :, 0]}"
+    )
+
+    v_poison = v.clone()
+    v_poison[:, 128, :, 0] = float("nan")
+    out_poison = xattn.flash_sca(q, k, v_poison, chunk_size=128, scale=scale, bos_mask=bos)
+    assert torch.equal(out_poison[0, 127, :, 0], expected), (
+        f"Expected FP64-replayed 65472 on poisoned-seg1 slow route, got {out_poison[0, 127, :, 0]}"
+    )
+    assert torch.equal(out_clean[0, :128], out_poison[0, :128])
+
+
+def test_flash_sca_h36_finalize_single_stripe_masks():
+    """H36Finalize<2> must cleanly handle live tiles with single-stripe presence masks 1 (kt=0) and 2 (kt=1)."""
+    _require_cuda()
+    device = torch.device("cuda")
+    B, L, Hq, Hkv, D = 1, 256, 12, 4, 128
+    g = torch.Generator(device=device).manual_seed(2026)
+    q = (torch.randn((B, L, Hq, D), dtype=torch.bfloat16, device=device, generator=g) * 0.25).requires_grad_(True)
+    k = (torch.randn((B, L, Hkv, D), dtype=torch.bfloat16, device=device, generator=g) * 0.25).requires_grad_(True)
+    v = (torch.randn((B, L, Hkv, D), dtype=torch.bfloat16, device=device, generator=g) * 0.25).requires_grad_(True)
+    dy = torch.randn((B, L, Hq, D), dtype=torch.bfloat16, device=device, generator=g) * 0.25
+    # Two 128-token segments: qt=0 attends only to kt=0 (stripe mask 1); qt=1 attends only to kt=1 (stripe mask 2).
+    bos = _make_bos_mask(B, [128, 128], device)
+    scale = 1.0 / math.sqrt(D)
+
+    out = xattn.flash_sca(q, k, v, chunk_size=128, scale=scale, bos_mask=bos, deterministic=True)
+    out.backward(dy)
+
+    qf = q.detach().double().requires_grad_(True)
+    kf = k.detach().double().requires_grad_(True)
+    vf = v.detach().double().requires_grad_(True)
+    kr = kf.repeat_interleave(Hq // Hkv, dim=2)
+    vr = vf.repeat_interleave(Hq // Hkv, dim=2)
+    seg = _make_segment_ids(B, [128, 128], device)
+    pos = torch.arange(L, device=device)
+    allowed = (pos[None, :] <= pos[:, None])[None] & (seg[:, :, None] == seg[:, None, :])
+    scores = torch.einsum("bqhd,bkhd->bhqk", qf, kr) * scale
+    scores = scores.masked_fill(~allowed[:, None], -torch.inf)
+    probs = scores.softmax(-1)
+    out_ref = torch.einsum("bhqk,bkhd->bqhd", probs, vr)
+    dq_ref, dk_ref, dv_ref = torch.autograd.grad(out_ref, (qf, kf, vf), dy.double())
+
+    torch.testing.assert_close(out.float(), out_ref.float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(q.grad.float(), dq_ref.float(), atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(k.grad.float(), dk_ref.float(), atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(v.grad.float(), dv_ref.float(), atol=3e-2, rtol=3e-2)
