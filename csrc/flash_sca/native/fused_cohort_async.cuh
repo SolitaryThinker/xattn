@@ -84,12 +84,12 @@ __global__ __launch_bounds__(352,1) void AsyncCore(
     const int* pairs=sc.pairs+(batch*sc.nkt+kt)*sc.nqt;
     const int qfirst=sc.ranges?sc.ranges[(batch*sc.nkt+kt)*2]:0;
     const int qlast=sc.ranges?sc.ranges[(batch*sc.nkt+kt)*2+1]:sc.nqt-1;
-    float next_l=INFINITY,next_d=0.f;
+    float next_l=-INFINITY,next_d=0.f;
     if(tid<128) {
       int first_qt,first_gh;
       if(AsyncNextRound(pairs,p.group,qlast+1,p.group-1,first_qt,first_gh)) {
         const int64_t ix=(int64_t(batch)*p.query_heads+hk*p.group)*p.q_length+first_qt*128+tid;
-        const float l=p.lse_in[ix]; next_l=isnan(l)?l:(isfinite(l)?l:INFINITY);
+        const float l=p.lse_in[ix]; next_l=isfinite(l)?-l*pt::kLog2e:-INFINITY;
         next_d=p.delta[ix];
       }
     }
@@ -216,7 +216,7 @@ __global__ __launch_bounds__(352,1) void AsyncCore(
           // Keep next round's statistics in registers while this round computes.
           if(tid<128 && has_next) {
             const int64_t ix=(int64_t(batch)*p.query_heads+hk*p.group+next_gh)*p.q_length+next_qt*128+tid;
-            const float l=p.lse_in[ix]; next_l=isnan(l)?l:(isfinite(l)?l:INFINITY);
+            const float l=p.lse_in[ix]; next_l=isfinite(l)?-l*pt::kLog2e:-INFINITY;
             next_d=p.delta[ix];
           }
           float pe[2][32];
@@ -225,8 +225,8 @@ __global__ __launch_bounds__(352,1) void AsyncCore(
           for(int blk=0;blk<2;++blk) {
             const int q0=(warp/4)*64+blk*32; uint32_t packed[16];
             TmemLoad32(lane_base|(tb+256+q0),pe[blk]); TmemWaitLd();
-            if(full_tile) kvr128::PStageFullInPlace<E>(pe[blk],nl+q0,p.scale,p.scale_log2,packed);
-            else kvr128::PStageVmInPlace<E>(pe[blk],nl+q0,vm[blk],p.scale,p.scale_log2,packed);
+            if(full_tile) kvr128::PStageFullInPlace<E>(pe[blk],nl+q0,p.scale_log2,packed);
+            else kvr128::PStageVmInPlace<E>(pe[blk],nl+q0,vm[blk],p.scale_log2,packed);
             dkpipe::TmemStore16(lane_base|(tb+256+q0),packed);
           }
           TmemWaitSt(); TmemFenceBeforeSync(); dvpipe::MbarArrive(bar(A::PF));

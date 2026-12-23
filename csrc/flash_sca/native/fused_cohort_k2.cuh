@@ -38,8 +38,6 @@ static_assert(!SCA_H36_SEP_DS || !K2_LATE_S, "H36 SEP_DS requires baseline S sch
 #endif
 #include "flash_sca/native/fused_cohort.cuh"
 static_assert(!SCA_H36_SEP_DS || SCA_H36_FP16_DQ, "SEP_DS is isolated to H36");
-static_assert(!SCA_H36_FP16_DQ || SCA_H36_SEP_DS,
-              "H36 requires SCA_H36_SEP_DS=1 for partial-tile non-finite isolation");
 #ifndef K2_CHUNK32
 #define K2_CHUNK32 1
 #endif
@@ -76,7 +74,7 @@ struct K2Plan : Plan {
   static constexpr int Bytes = 231424;
 };
 static_assert(K2Plan::Bars + 8 * K2Plan::Count <= K2Plan::Stats);
-static_assert(K2Plan::Stats + (K2_DOUBLE_DL ? 1536 : 1024) + 16 <= K2Plan::Bytes);
+static_assert(K2Plan::Stats + (K2_DOUBLE_DL ? 1536 : 1024) <= K2Plan::Bytes);
 
 __device__ __forceinline__ bool K2NextRound(const int* pairs, int group, int qt, int gh, int& nqt, int& ngh) {
   if (gh + 1 < group) { nqt = qt; ngh = gh + 1; return true; }
@@ -130,97 +128,6 @@ __device__ __forceinline__ float4 LdGlobalCgF4(const float* ptr) {
   return v;
 }
 
-__device__ __forceinline__ uint32_t K2NfMask2(uint32_t w) {
-  return ((w & 0x7f807f80u) + 0x00800080u) & 0x80008000u;
-}
-__device__ __forceinline__ uint32_t K2Sanitize2(uint32_t w) {
-  const uint32_t nf = K2NfMask2(w);
-  if (nf == 0u) return w;
-  if (nf & 0x00008000u) w &= 0xffff0000u;
-  if (nf & 0x80000000u) w &= 0x0000ffffu;
-  return w;
-}
-__device__ __forceinline__ uint4 K2SanitizeU4(uint4 v) {
-  v.x = K2Sanitize2(v.x);
-  v.y = K2Sanitize2(v.y);
-  v.z = K2Sanitize2(v.z);
-  v.w = K2Sanitize2(v.w);
-  return v;
-}
-__device__ __forceinline__ float K2SynthProb(uint32_t p_pos, uint32_t p_nan, int x) {
-  if ((p_nan >> x) & 1u) return __int_as_float(0x7fc00000);
-  return ((p_pos >> x) & 1u) ? 1.f : 0.f;
-}
-__device__ __forceinline__ void K2ExtractProbMasks(const uint32_t (&packed)[16],
-                                                   uint32_t& p_pos, uint32_t& p_nan) {
-  uint32_t pm = 0u, nm = 0u;
-#pragma unroll
-  for (int x = 0; x < 32; ++x) {
-    const uint16_t bits = static_cast<uint16_t>(
-        (x & 1) ? (packed[x >> 1] >> 16) : (packed[x >> 1] & 0xffffu));
-    const float pb = __bfloat162float(__ushort_as_bfloat16(bits));
-    if (isnan(pb)) nm |= (1u << x);
-    else if (pb > 0.f) pm |= (1u << x);
-  }
-  p_pos = pm;
-  p_nan = nm;
-}
-__device__ __forceinline__ const __nv_bfloat16* K2OrigKeyPtr(const Params& p, int batch, int hk, int key_idx) {
-  if (p.prev_length > 0 && key_idx < p.prev_length) {
-    const Operand& op = p.prev_k;
-    return static_cast<const __nv_bfloat16*>(op.ptr) + int64_t(batch) * op.batch_stride +
-           int64_t(key_idx) * op.row_stride + int64_t(hk) * op.head_stride;
-  }
-  const Operand& op = p.k;
-  const int64_t lr = int64_t(key_idx) - p.prev_length;
-  return static_cast<const __nv_bfloat16*>(op.ptr) + int64_t(batch) * op.batch_stride +
-         lr * op.row_stride + int64_t(hk) * op.head_stride;
-}
-__device__ __forceinline__ const __nv_bfloat16* K2OrigQPtr(const Params& p, int batch, int hq, int q_idx) {
-  const Operand& op = p.q;
-  return static_cast<const __nv_bfloat16*>(op.ptr) + int64_t(batch) * op.batch_stride +
-         int64_t(q_idx) * op.row_stride + int64_t(hq) * op.head_stride;
-}
-__device__ __forceinline__ const __nv_bfloat16* K2OrigDyPtr(const Params& p, int batch, int hq, int q_idx) {
-  return static_cast<const __nv_bfloat16*>(p.dy) +
-         ((int64_t(batch) * p.q_length + q_idx) * p.query_heads + hq) * 128;
-}
-__device__ __forceinline__ bool K2SanitizeSmem32KBWarp(unsigned char* base, int lane) {
-  uint4* const p4 = reinterpret_cast<uint4*>(base);
-  uint32_t any = 0u;
-  for (int i = lane; i < 2048; i += 32) {
-    const uint4 v = p4[i];
-    const uint32_t nf = K2NfMask2(v.x) | K2NfMask2(v.y) | K2NfMask2(v.z) | K2NfMask2(v.w);
-    if (__builtin_expect(nf != 0u, 0)) {
-      any |= nf;
-      p4[i] = K2SanitizeU4(v);
-    }
-  }
-  const bool sanitized = __any_sync(0xffffffffu, any != 0u);
-  if (sanitized) FenceProxyAsyncShared();
-  __syncwarp();
-  return sanitized;
-}
-__device__ __forceinline__ void K2RestoreK32KBWarp(unsigned char* sk, const Params& p,
-                                                   int batch, int hk, int kb, int lane) {
-  const bool is_prev = (p.prev_length > 0 && kb < p.prev_length);
-  const Operand& op = is_prev ? p.prev_k : p.k;
-  const int64_t lr0 = is_prev ? int64_t(kb) : (int64_t(kb) - p.prev_length);
-  const auto* base_k = static_cast<const __nv_bfloat16*>(op.ptr) +
-                       int64_t(batch) * op.batch_stride + int64_t(hk) * op.head_stride;
-  for (int idx = lane; idx < 2048; idx += 32) {
-    const int k = idx >> 4;
-    const int c8 = idx & 15;
-    const int slab = c8 >> 3;
-    const int chunk = c8 & 7;
-    const uint4 val = reinterpret_cast<const uint4*>(base_k + (lr0 + k) * op.row_stride)[c8];
-    uint4* const dst_row = reinterpret_cast<uint4*>(sk + slab * Plan::Slab + k * 128);
-    dst_row[chunk ^ (k & 7)] = val;
-  }
-  FenceProxyAsyncShared();
-  __syncwarp();
-}
-
 template <bool kPersist, int Stripes = SCA_H6_STRIPES>
 __device__ __forceinline__ void K2CoreBody(
     const UmmaLaunchParams& lp, FusedCohortScratch sc, int batch_arg, int hk_arg) {
@@ -232,8 +139,6 @@ __device__ __forceinline__ void K2CoreBody(
   uint32_t* slot = reinterpret_cast<uint32_t*>(sm + A::Ctrl);
   int* claimed = reinterpret_cast<int*>(sm + A::Ctrl + 4);
   int* final_do = reinterpret_cast<int*>(sm + A::Ctrl + 8);
-  uint32_t* sm_nf_q = reinterpret_cast<uint32_t*>(sm + A::Ctrl + 12);
-  uint32_t* drain_nf_k = reinterpret_cast<uint32_t*>(sm + A::Ctrl + 16);
   if (warp == 0) { TmemAlloc(512, slot); TmemRelinquish(); }
   TmemFenceBeforeSync(); K2AllSync(); TmemFenceAfterSync();
   const uint32_t tb = *slot & 511u;
@@ -246,28 +151,17 @@ __device__ __forceinline__ void K2CoreBody(
     const int fmt = BwdTok<E>::kFormat;
     const uint32_t sid = MakeInstrDesc(fmt, 128, 128, 0, 0);
     const uint32_t gid = MakeInstrDesc(fmt, 128, 128, 0, 1);
-    bool bars_inited = false;
     for (;;) {
       if (warp == 12 && lane == 0) {
-        const int next_task = atomicAdd(sc.counter, 1u);
-        *claimed = next_task;
-        if (bars_inited) {
-          for (int i = 0; i < A::Count; ++i) {
-            asm volatile("mbarrier.inval.shared::cta.b64 [%0];" :: "r"(bar(i)) : "memory");
-          }
-          bars_inited = false;
+        *claimed = atomicAdd(sc.counter, 1u);
+        for (int i = 0; i < A::Count; ++i) {
+          int cnt = 1;
+          if (i == A::PF || i == A::DSF) cnt = 256;
+          else if (i == A::DQDrained || i == A::SliceReady00 || i == A::SliceReady01 ||
+                   i == A::SliceReady10 || i == A::SliceReady11) cnt = 128;
+          MbarInit(bar(i), cnt);
         }
-        if (next_task < total_tasks) {
-          for (int i = 0; i < A::Count; ++i) {
-            int cnt = 1;
-            if (i == A::PF || i == A::DSF) cnt = 256;
-            else if (i == A::DQDrained || i == A::SliceReady00 || i == A::SliceReady01 ||
-                     i == A::SliceReady10 || i == A::SliceReady11) cnt = 128;
-            MbarInit(bar(i), cnt);
-          }
-          MbarInitFence();
-          bars_inited = true;
-        }
+        MbarInitFence();
       }
       K2AllSync();
       const int task = *claimed;
@@ -336,28 +230,12 @@ __device__ __forceinline__ void K2CoreBody(
           MbarWait(bar(A::LG0), 0); TmemFenceAfterSync(); __syncwarp();
           if (lane == 0) { issue_dp(0); MmaCommitRaw(bar(A::DPF)); }
           int cqt = first_qt, cgh = first_gh;
-#if SCA_H36_SEP_DS
-          const bool kt_nf_k =
-              (sc.h36_partials[((int64_t(batch) * p.kv_heads + hk) * sc.nkt + kt) * 2 + 1] & 1u) != 0u;
-#endif
           for (int r = 0;; ++r) {
             int nqt, ngh;
             const bool more = K2NextRound(pairs, p.group, cqt, cgh, nqt, ngh);
             const int st = r & 1, ph = r & 1, st1 = (r + 1) & 1;
             const uint32_t sph1 = ((r + 1) / 2) & 1u;
-#if SCA_H36_SEP_DS
-            const bool full_tile = (pairs[cqt] & 1) != 0;
-            const int hq_r = hk * p.group + cgh;
-            const bool round_nf_do =
-                !full_tile && (sc.h36_do_nf[(int64_t(batch) * sc.nqt + cqt) * p.query_heads + hq_r] != 0u);
-#endif
             MbarWait(bar(A::PF), ph); TmemFenceAfterSync(); __syncwarp();
-#if SCA_H36_SEP_DS
-            if (__builtin_expect(round_nf_do, 0)) {
-              MbarWait(bar(A::DPF), ph);
-              K2SanitizeSmem32KBWarp(sg, lane);
-            }
-#endif
             if (lane == 0) {
               const uint64_t gd = MakeSmemDesc(SmemAddr(sg + (SCA_H36_SEP_DS ? 0 : st * 32768)), A::Slab / 16, 64).value;
 #pragma unroll
@@ -370,11 +248,6 @@ __device__ __forceinline__ void K2CoreBody(
               if (lane == 0) { issue_s(st1); MmaCommitRaw(bar(A::SF)); }
             }
             MbarWait(bar(A::DSF), ph); TmemFenceAfterSync(); __syncwarp();
-            const bool round_nf_k = !full_tile && kt_nf_k;
-            if (__builtin_expect(round_nf_k, 0)) {
-              if (more) MbarWait(bar(A::SF), (r + 1) & 1u);
-              K2SanitizeSmem32KBWarp(sk, lane);
-            }
             if (lane == 0) {
               IssueDq(tb + 384, sm + A::DS, sk, fmt);
               MmaCommitRaw(bar(A::DQReady));
@@ -388,18 +261,7 @@ __device__ __forceinline__ void K2CoreBody(
               MmaCommitRaw(bar(A::DSFree));
               MmaCommitRaw(bar(A::QFree0 + st));
             }
-            if (__builtin_expect(round_nf_k && more, 0)) {
-              MbarWait(bar(A::DQReady), ph);
-              K2RestoreK32KBWarp(sk, p, batch, hk, kb, lane);
-            }
-            if (!more) {
-              MbarWait(bar(A::OFree0), ph);
-              MbarWait(bar(A::DSFree), ph);
-              MbarWait(bar(A::QFree0 + st), (r / 2) & 1u);
-              if (r >= 1) MbarWait(bar(A::QFree0 + ((r - 1) & 1)), ((r - 1) / 2) & 1u);
-              MbarWait(bar(A::DQDrained), ph);
-              break;
-            }
+            if (!more) { MbarWait(bar(A::QFree0 + st), (r / 2) & 1u); break; }
             MbarWait(bar(A::DQDrained), ph);
             MbarWait(bar(A::LG0), (r + 1) & 1u); TmemFenceAfterSync(); __syncwarp();
             if (lane == 0) { issue_dp(0); MmaCommitRaw(bar(A::DPF)); }
@@ -417,14 +279,7 @@ __device__ __forceinline__ void K2CoreBody(
               }
               MmaCommitRaw(bar(A::QFree0 + st));
             }
-            if (!more) {
-              MbarWait(bar(A::OFree0 + st), (r / 2) & 1u);
-              if (r >= 1) MbarWait(bar(A::OFree0 + ((r - 1) & 1)), ((r - 1) / 2) & 1u);
-              MbarWait(bar(A::QFree0 + st), (r / 2) & 1u);
-              if (r >= 1) MbarWait(bar(A::QFree0 + ((r - 1) & 1)), ((r - 1) / 2) & 1u);
-              MbarWait(bar(A::DQDrained), ph);
-              break;
-            }
+            if (!more) { MbarWait(bar(A::QFree0 + st), (r / 2) & 1u); break; }
             MbarWait(bar(A::LQ0 + st1), sph1); TmemFenceAfterSync(); __syncwarp();
             if (lane == 0) { issue_s(st1); MmaCommitRaw(bar(A::SF)); }
             MbarWait(bar(A::DQDrained), ph);
@@ -448,14 +303,7 @@ __device__ __forceinline__ void K2CoreBody(
               }
               MmaCommitRaw(bar(A::QFree0 + st));
             }
-            if (!more) {
-              MbarWait(bar(A::OFree0 + st), (r / 2) & 1u);
-              if (r >= 1) MbarWait(bar(A::OFree0 + ((r - 1) & 1)), ((r - 1) / 2) & 1u);
-              MbarWait(bar(A::QFree0 + st), (r / 2) & 1u);
-              if (r >= 1) MbarWait(bar(A::QFree0 + ((r - 1) & 1)), ((r - 1) / 2) & 1u);
-              MbarWait(bar(A::DQDrained), ph);
-              break;
-            }
+            if (!more) { MbarWait(bar(A::QFree0 + st), (r / 2) & 1u); break; }
             MbarWait(bar(A::DQDrained), ph);
             MbarWait(bar(A::LG0 + st1), sph1); TmemFenceAfterSync(); __syncwarp();
             if (lane == 0) { issue_dp(st1); MmaCommitRaw(bar(A::DPF)); }
@@ -643,35 +491,17 @@ __device__ __forceinline__ void K2CoreBody(
         int cqt = first_qt, cgh = first_gh;
         uint32_t final_phase = 0;
 #if SCA_H36_FP16_DQ
-        const int kb = kt * 128;
-        const int8_t* const tile_shifts =
-            sc.h36_shifts +
-            (int64_t(batch) * sc.nqt * p.query_heads + int64_t(hk) * p.group) * 128;
-        const bool kt_nf_k =
-            (sc.h36_partials[((int64_t(batch) * p.kv_heads + hk) * sc.nkt + kt) * 2 + 1] & 1u) != 0u;
-        if (__builtin_expect(kt_nf_k, 0)) {
-          const uint4* const krow =
-              reinterpret_cast<const uint4*>(K2OrigKeyPtr(p, batch, hk, kb + row_d));
-          uint32_t nf = 0u;
-#pragma unroll
-          for (int u = 0; u < 16; ++u) {
-            const uint4 kv = krow[u];
-            nf |= K2NfMask2(kv.x) | K2NfMask2(kv.y) | K2NfMask2(kv.z) | K2NfMask2(kv.w);
-          }
-          const uint32_t ballot = __ballot_sync(0xffffffffu, nf != 0u);
-          if (lane == 0) drain_nf_k[warp - 8] = ballot;
-          K2DrainSync();
-        }
+        const float* const tile_scales =
+            sc.h36_scales +
+            (int64_t(batch) * sc.nqt * p.query_heads + int64_t(hk) * p.group) * 2;
 #endif
         for (int r = 0;; ++r) {
           const int pair = pairs[cqt];
           const bool is_last = (pair & (1 << 30)) != 0;
           {
 #if SCA_H36_FP16_DQ
-            // Coalesced per-row shift load before DQReady wait (128B per round, 0 extra regs).
-            const int sh = static_cast<int>(tile_shifts[(int64_t(cqt) * p.query_heads + cgh) * 128 + row_d]);
-            const float inv_scale = __uint_as_float(static_cast<uint32_t>(127 + sh) << 23);
-            const bool full_tile = (pair & 1) != 0;
+            // Prefetch per-(b,hk,qt,gh) inv_scale before DQReady wait (hides load latency, 0 extra regs).
+            const float inv_scale = tile_scales[(int64_t(cqt) * p.query_heads + cgh) * 2];
 #endif
             MbarWait(bar(A::DQReady), r & 1u); TmemFenceAfterSync();
             float v0[32], v1[32], v2[32], v3[32];
@@ -679,40 +509,7 @@ __device__ __forceinline__ void K2CoreBody(
             TmemLoad32(lane_base | (tb + 384 + 32), v1);
             TmemLoad32(lane_base | (tb + 384 + 64), v2);
             TmemLoad32(lane_base | (tb + 384 + 96), v3);
-            TmemWaitLd();
-#if SCA_H36_FP16_DQ && SCA_H36_SEP_DS
-            if (__builtin_expect(!full_tile && kt_nf_k, 0)) {
-              const int q_abs = cqt * 128 + row_d;
-              const auto bd = detail::RowBounds(p, batch, q_abs);
-              const int klo = max(0, bd.lo - kb);
-              const int khi = min(127, bd.hi - kb);
-              if (klo <= khi) {
-                for (int w = 0; w < 4; ++w) {
-                  uint32_t m = drain_nf_k[w];
-                  while (m != 0u) {
-                    const int lk = w * 32 + (__ffs(m) - 1);
-                    m &= m - 1u;
-                    if (lk >= klo && lk <= khi) {
-                      const float ds_val = __bfloat162float(
-                          *reinterpret_cast<const __nv_bfloat16*>(sm + A::DS + Swizzle(lk, row_d)));
-                      const __nv_bfloat16* const krow = K2OrigKeyPtr(p, batch, hk, kb + lk);
-                      for (int d = 0; d < 32; ++d) {
-                        const float kv0 = __bfloat162float(krow[d]);
-                        if (!isfinite(kv0)) v0[d] = fmaf(ds_val, kv0, v0[d]);
-                        const float kv1 = __bfloat162float(krow[32 + d]);
-                        if (!isfinite(kv1)) v1[d] = fmaf(ds_val, kv1, v1[d]);
-                        const float kv2 = __bfloat162float(krow[64 + d]);
-                        if (!isfinite(kv2)) v2[d] = fmaf(ds_val, kv2, v2[d]);
-                        const float kv3 = __bfloat162float(krow[96 + d]);
-                        if (!isfinite(kv3)) v3[d] = fmaf(ds_val, kv3, v3[d]);
-                      }
-                    }
-                  }
-                }
-              }
-            }
-#endif
-            TmemFenceBeforeSync();
+            TmemWaitLd(); TmemFenceBeforeSync();
             dvpipe::MbarArrive(bar(A::DQDrained));
             const int pub_id = r & 1;
 #if SCA_H36_FP16_DQ
@@ -839,7 +636,6 @@ __device__ __forceinline__ void K2CoreBody(
     unsigned char *sg = sm + A::G, *sk = sm + A::K, *sv = sm + A::V;
     float* nl = reinterpret_cast<float*>(sm + A::Stats);
     float* dl_base = nl + 128;
-    uint32_t* pack_nf_mask = reinterpret_cast<uint32_t*>(sm + A::Stats + (K2_DOUBLE_DL ? 1536 : 1024));
     auto bar = [&](int i) { return SmemAddr(sm + A::Bars + 8 * i); };
     const uint32_t lane_base = uint32_t((warp & 3) * 32) << 16;
     for (;;) {
@@ -892,35 +688,14 @@ __device__ __forceinline__ void K2CoreBody(
             float* dl = dl_base + (K2_DOUBLE_DL ? (st * 128) : 0);
             int nqt, ngh;
             const bool has_next = K2NextRound(pairs, p.group, qt, gh, nqt, ngh);
-            if (tid < 128) {
-              nl[tid] = isnan(raw_l) ? raw_l : (isfinite(raw_l) ? raw_l : INFINITY);
-              dl[tid] = raw_d;
-            }
-            if (tid == 0) *sm_nf_q = 0u;
+            if (tid < 128) { nl[tid] = isfinite(raw_l) ? -raw_l * pt::kLog2e : -INFINITY; dl[tid] = raw_d; }
             K2PackSync();
             if (tid < 128 && has_next) {
               const int64_t ix = (int64_t(batch) * p.query_heads + hk * p.group + ngh) * p.q_length + nqt * 128 + tid;
               raw_l = p.lse_in[ix]; raw_d = p.delta[ix];
             }
             float pe[2][32];
-            uint32_t p_pos0 = 0u, p_pos1 = 0u, p_nan0 = 0u, p_nan1 = 0u;
             MbarWait(bar(A::SF), ph); TmemFenceAfterSync();
-#if SCA_H36_SEP_DS
-            if (!full_tile) {
-              uint4* const sq_u4 = reinterpret_cast<uint4*>(sm + A::Q + st * 32768);
-              uint32_t q_nf = 0u;
-#pragma unroll
-              for (int k = 0; k < 8; ++k) {
-                const uint4 qv = sq_u4[k * 256 + tid];
-                const uint32_t nf = K2NfMask2(qv.x) | K2NfMask2(qv.y) | K2NfMask2(qv.z) | K2NfMask2(qv.w);
-                if (__builtin_expect(nf != 0u, 0)) {
-                  q_nf |= nf;
-                  sq_u4[k * 256 + tid] = K2SanitizeU4(qv);
-                }
-              }
-              if (__builtin_expect(q_nf != 0u, 0)) atomicOr(sm_nf_q, 1u);
-            }
-#endif
 #if K2_BATCH_TMLD
             TmemLoad32(lane_base | (tb + 256 + (warp / 4) * 64), pe[0]);
             TmemLoad32(lane_base | (tb + 256 + (warp / 4) * 64 + 32), pe[1]);
@@ -928,12 +703,8 @@ __device__ __forceinline__ void K2CoreBody(
 #pragma unroll
             for (int blk = 0; blk < 2; ++blk) {
               const int q0 = (warp / 4) * 64 + blk * 32; uint32_t packed[16];
-              if (full_tile) kvr128::PStageFullInPlace<E>(pe[blk], nl + q0, p.scale, p.scale_log2, packed);
-              else {
-                kvr128::PStageVmInPlace<E>(pe[blk], nl + q0, vm[blk], p.scale, p.scale_log2, packed);
-                if (blk == 0) K2ExtractProbMasks(packed, p_pos0, p_nan0);
-                else K2ExtractProbMasks(packed, p_pos1, p_nan1);
-              }
+              if (full_tile) kvr128::PStageFullInPlace<E>(pe[blk], nl + q0, p.scale_log2, packed);
+              else kvr128::PStageVmInPlace<E>(pe[blk], nl + q0, vm[blk], p.scale_log2, packed);
               dkpipe::TmemStore16(lane_base | (tb + 256 + q0), packed);
             }
 #else
@@ -941,12 +712,8 @@ __device__ __forceinline__ void K2CoreBody(
             for (int blk = 0; blk < 2; ++blk) {
               const int q0 = (warp / 4) * 64 + blk * 32; uint32_t packed[16];
               TmemLoad32(lane_base | (tb + 256 + q0), pe[blk]); TmemWaitLd();
-              if (full_tile) kvr128::PStageFullInPlace<E>(pe[blk], nl + q0, p.scale, p.scale_log2, packed);
-              else {
-                kvr128::PStageVmInPlace<E>(pe[blk], nl + q0, vm[blk], p.scale, p.scale_log2, packed);
-                if (blk == 0) K2ExtractProbMasks(packed, p_pos0, p_nan0);
-                else K2ExtractProbMasks(packed, p_pos1, p_nan1);
-              }
+              if (full_tile) kvr128::PStageFullInPlace<E>(pe[blk], nl + q0, p.scale_log2, packed);
+              else kvr128::PStageVmInPlace<E>(pe[blk], nl + q0, vm[blk], p.scale_log2, packed);
               dkpipe::TmemStore16(lane_base | (tb + 256 + q0), packed);
             }
 #endif
@@ -969,142 +736,10 @@ __device__ __forceinline__ void K2CoreBody(
 #pragma unroll
             for (int blk = 0; blk < 2; ++blk)
               TransposeDs(SCA_H36_SEP_DS ? sm + A::DS : sg + st * 32768, (warp % 4) * 32 + lane, (warp / 4) * 64 + blk * 32, dsv[blk]);
-#if SCA_H36_SEP_DS
-            {
-              const int hq_r = hk * p.group + gh;
-              const bool round_nf_do =
-                  !full_tile && (sc.h36_do_nf[(int64_t(batch) * sc.nqt + qt) * p.query_heads + hq_r] != 0u);
-              if (__builtin_expect(round_nf_do, 0)) {
-                MbarWait(bar(A::OFree0), ph); TmemFenceAfterSync();
-                if (warp < 4) {
-                  const uint4* const dyrow = reinterpret_cast<const uint4*>(
-                      K2OrigDyPtr(p, batch, hq_r, qt * 128 + warp * 32 + lane));
-                  uint32_t nf = 0u;
-#pragma unroll
-                  for (int u = 0; u < 16; ++u) {
-                    const uint4 dv = dyrow[u];
-                    nf |= K2NfMask2(dv.x) | K2NfMask2(dv.y) | K2NfMask2(dv.z) | K2NfMask2(dv.w);
-                  }
-                  const uint32_t ballot = __ballot_sync(0xffffffffu, nf != 0u);
-                  if (lane == 0) pack_nf_mask[warp] = ballot;
-                }
-                K2PackSync();
-                for (int half_id = 0; half_id < 2; ++half_id) {
-                  if ((warp >> 2) == half_id) {
-                    const uint32_t hit0 = vm[0] & pack_nf_mask[half_id * 2 + 0];
-                    const uint32_t hit1 = vm[1] & pack_nf_mask[half_id * 2 + 1];
-                    if (__any_sync(0xffffffffu, (hit0 | hit1) != 0u)) {
-                      TmemFenceAfterSync();
-                      for (int c = 0; c < 128; c += 32) {
-                        float dv_acc[32];
-                        TmemLoad32(lane_base | (tb + 128 + c), dv_acc); TmemWaitLd();
-                        uint32_t m0 = hit0;
-                        while (m0 != 0u) {
-                          const int x = __ffs(m0) - 1;
-                          m0 &= m0 - 1u;
-                          const int q_local = half_id * 64 + x;
-                          const float p_bf16 = K2SynthProb(p_pos0, p_nan0, x);
-                          const __nv_bfloat16* const dyrow = K2OrigDyPtr(p, batch, hq_r, qt * 128 + q_local);
-                          for (int d = 0; d < 32; ++d) {
-                            const float dyv = __bfloat162float(dyrow[c + d]);
-                            if (!isfinite(dyv)) dv_acc[d] = fmaf(p_bf16, dyv, dv_acc[d]);
-                          }
-                        }
-                        uint32_t m1 = hit1;
-                        while (m1 != 0u) {
-                          const int x = __ffs(m1) - 1;
-                          m1 &= m1 - 1u;
-                          const int q_local = half_id * 64 + 32 + x;
-                          const float p_bf16 = K2SynthProb(p_pos1, p_nan1, x);
-                          const __nv_bfloat16* const dyrow = K2OrigDyPtr(p, batch, hq_r, qt * 128 + q_local);
-                          for (int d = 0; d < 32; ++d) {
-                            const float dyv = __bfloat162float(dyrow[c + d]);
-                            if (!isfinite(dyv)) dv_acc[d] = fmaf(p_bf16, dyv, dv_acc[d]);
-                          }
-                        }
-                        uint32_t tmp[32];
-#pragma unroll
-                        for (int d = 0; d < 32; ++d) tmp[d] = __float_as_uint(dv_acc[d]);
-                        TmemStore32(lane_base | (tb + 128 + c), tmp);
-                      }
-                      TmemWaitSt(); TmemFenceBeforeSync();
-                    }
-                  }
-                  K2PackSync();
-                }
-              }
-            }
-            FenceProxyAsyncShared();
-            if (!full_tile) K2PackSync();
-            TmemFenceBeforeSync(); dvpipe::MbarArrive(bar(A::DSF));
-            if (__builtin_expect(!full_tile && (*sm_nf_q != 0u), 0)) {
-              const int hq_r = hk * p.group + gh;
-              MbarWait(bar(A::QFree0 + st), sph); TmemFenceAfterSync();
-              if (warp < 4) {
-                const uint4* const qrow = reinterpret_cast<const uint4*>(
-                    K2OrigQPtr(p, batch, hq_r, qt * 128 + warp * 32 + lane));
-                uint32_t nf = 0u;
-#pragma unroll
-                for (int u = 0; u < 16; ++u) {
-                  const uint4 qv = qrow[u];
-                  nf |= K2NfMask2(qv.x) | K2NfMask2(qv.y) | K2NfMask2(qv.z) | K2NfMask2(qv.w);
-                }
-                const uint32_t ballot = __ballot_sync(0xffffffffu, nf != 0u);
-                if (lane == 0) pack_nf_mask[warp] = ballot;
-              }
-              K2PackSync();
-              for (int half_id = 0; half_id < 2; ++half_id) {
-                if ((warp >> 2) == half_id) {
-                  const uint32_t hit0 = vm[0] & pack_nf_mask[half_id * 2 + 0];
-                  const uint32_t hit1 = vm[1] & pack_nf_mask[half_id * 2 + 1];
-                  if (__any_sync(0xffffffffu, (hit0 | hit1) != 0u)) {
-                    TmemFenceAfterSync();
-                    const int key_local = (warp & 3) * 32 + lane;
-                    for (int c = 0; c < 128; c += 32) {
-                      float dk_acc[32];
-                      TmemLoad32(lane_base | (tb + c), dk_acc); TmemWaitLd();
-                      uint32_t m0 = hit0;
-                      while (m0 != 0u) {
-                        const int x = __ffs(m0) - 1;
-                        m0 &= m0 - 1u;
-                        const int q_local = half_id * 64 + x;
-                        const float ds_bf16 = __bfloat162float(
-                            *reinterpret_cast<const __nv_bfloat16*>(sm + A::DS + Swizzle(key_local, q_local)));
-                        const __nv_bfloat16* const qrow = K2OrigQPtr(p, batch, hq_r, qt * 128 + q_local);
-                        for (int d = 0; d < 32; ++d) {
-                          const float qv = __bfloat162float(qrow[c + d]);
-                          if (!isfinite(qv)) dk_acc[d] = fmaf(ds_bf16, qv, dk_acc[d]);
-                        }
-                      }
-                      uint32_t m1 = hit1;
-                      while (m1 != 0u) {
-                        const int x = __ffs(m1) - 1;
-                        m1 &= m1 - 1u;
-                        const int q_local = half_id * 64 + 32 + x;
-                        const float ds_bf16 = __bfloat162float(
-                            *reinterpret_cast<const __nv_bfloat16*>(sm + A::DS + Swizzle(key_local, q_local)));
-                        const __nv_bfloat16* const qrow = K2OrigQPtr(p, batch, hq_r, qt * 128 + q_local);
-                        for (int d = 0; d < 32; ++d) {
-                          const float qv = __bfloat162float(qrow[c + d]);
-                          if (!isfinite(qv)) dk_acc[d] = fmaf(ds_bf16, qv, dk_acc[d]);
-                        }
-                      }
-                      uint32_t tmp[32];
-#pragma unroll
-                      for (int d = 0; d < 32; ++d) tmp[d] = __float_as_uint(dk_acc[d]);
-                      TmemStore32(lane_base | (tb + c), tmp);
-                    }
-                    TmemWaitSt(); TmemFenceBeforeSync();
-                  }
-                }
-                K2PackSync();
-              }
-            }
-#else
             FenceProxyAsyncShared(); TmemFenceBeforeSync(); dvpipe::MbarArrive(bar(A::DSF));
-#endif
-            // Always synchronize pack warps before the next round overwrites shared nl[].
+#if !K2_DOUBLE_DL
             K2PackSync();
+#endif
           }
         }
       }

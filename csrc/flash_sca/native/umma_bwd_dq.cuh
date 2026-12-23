@@ -492,7 +492,7 @@ __global__ void __launch_bounds__(kThreads) DqKernel(
     bool ok;
   };
   const DqLse2 lse2 = [&]() -> DqLse2 {
-    const bool ok = live && !isinf(lse_i);
+    const bool ok = live && lse_i > -INFINITY && lse_i < INFINITY;
     return DqLse2{ok ? lse_i * kDqLog2e : INFINITY, ok};
   }();
   const bool lse_ok = lse2.ok;

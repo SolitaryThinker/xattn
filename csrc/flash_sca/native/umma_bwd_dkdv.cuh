@@ -863,7 +863,7 @@ __global__ void __launch_bounds__(kBwdThreads, XATTN_BWD_MIN_BLOCKS) BackwardDkd
               } else {
                 const int64_t stat = (b * p.query_heads + hq) * p.q_length + ic;
                 const float lse = p.lse_in != nullptr ? p.lse_in[stat] : -INFINITY;
-                smeta[sc].lse2 = isnan(lse) ? lse : (isfinite(lse) ? lse * pt::kLog2e : INFINITY);
+                smeta[sc].lse2 = isfinite(lse) ? lse * pt::kLog2e : INFINITY;
                 smeta[sc].delta = p.delta != nullptr ? p.delta[stat] : 0.f;
               }
               continue;

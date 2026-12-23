@@ -1101,8 +1101,6 @@ std::tuple<at::Tensor, at::Tensor> Forward(
     p.tile_bounds = prepared.tile_bounds.data_ptr<int32_t>();
   }
 
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(q.get_device());
-  at::Tensor fwd_cnt_buf;
   umma::fwd_host::PreparedUmmaCall umma_call;
   if (body != umma::fwdpipe::ForwardBody::kGeneric && !order_instrument &&
       HasUmmaForwardLeaf(p.qk_dim, p.value_dim)) {
@@ -1128,19 +1126,7 @@ std::tuple<at::Tensor, at::Tensor> Forward(
       } else {
         umma_call.launch.maps.tile128_bounds_ready = use_tile128_meta;
         umma_call.launch.maps.fwd_ljf_order = fwd_ljf_ptr;
-        if (fwd_cnt_ptr != nullptr) {
-          umma_call.launch.maps.fwd_counter = fwd_cnt_ptr;
-        } else if (QkBucket(p.qk_dim) == 128 && ValueBucket(p.value_dim) == 128 && !p.strict &&
-                   p.q_segment == nullptr && p.scale_log2 > 0.f &&
-                   (p.row_lo == nullptr || use_tile128_meta)) {
-          // Give every persistent-eligible forward invocation its own zeroed counter word so
-          // overlapping streams never contend on a shared counter (and avoid allocating/zeroing
-          // for non-persistent kPipe configurations that never read fwd_counter).
-          fwd_cnt_buf = EmptyCuda({1}, at::kInt, q.device());
-          C10_CUDA_CHECK(cudaMemsetAsync(fwd_cnt_buf.data_ptr(), 0, sizeof(unsigned int), stream));
-          umma_call.launch.maps.fwd_counter =
-              reinterpret_cast<unsigned int*>(fwd_cnt_buf.data_ptr<int32_t>());
-        }
+        umma_call.launch.maps.fwd_counter = fwd_cnt_ptr;
       }
     }
     p.umma_maps = &umma_call.launch.maps;
@@ -1151,6 +1137,7 @@ std::tuple<at::Tensor, at::Tensor> Forward(
     return ThreadPhaseCount(Phase::kForward, Body::kUmma, Body::kUmma, State::kRan);
   };
   const int64_t umma_ran_before = umma_ran();
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(q.get_device());
   // Launch fast 1-wave RowBoundsKernel<2> (+ tile128_bounds) & BuildFwdLjf right before
   // LaunchForward (after host TMA descriptor lookup) so there is zero host bubble.
   if (visibility_plan == nullptr) {
@@ -1842,13 +1829,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
         (given_delta ? 0 : p.batch * p.query_heads * p.q_length * 4) +
         (analytic_span * 2 * 4) + 65536;
     constexpr int64_t dq_element_bytes = SCA_H36_FP16_DQ ? 2 : 4;
-    const int64_t h36_partial_bytes =
-        SCA_H36_FP16_DQ ? (p.batch * p.kv_heads * nkt_f * 2 * 4) : 0;
-    const int64_t h36_shift_bytes =
-        SCA_H36_FP16_DQ ? (p.batch * nqt_f * p.query_heads * 128) : 0;
-    const int64_t h36_do_nf_bytes =
-        SCA_H36_FP16_DQ ? (((p.batch * nqt_f * p.query_heads + 15) / 16) * 16) : 0;
-    const int64_t h36_bytes = h36_partial_bytes + h36_shift_bytes + h36_do_nf_bytes;
+    const int64_t h36_partial_ints =
+        SCA_H36_FP16_DQ ? (p.batch * p.kv_heads * SCA_H39_KV_PARTS * 2) : 0;
+    const int64_t h36_scale_floats =
+        SCA_H36_FP16_DQ ? (p.batch * nqt_f * p.query_heads * 2) : 0;
+    const int64_t h36_bytes = (h36_partial_ints + h36_scale_floats) * 4;
     // Account for all shared metadata, Delta, analytic bounds and alignment slack before sizing
     // concurrent cohorts. Keep cohort_cap=205 MiB unchanged so 8K/32K/64K 48/8 slot counts stay
     // bit-exact; 512 MiB hard_cap enables 131K context across G=3..6 with Stripes=1 fallback above.
@@ -1896,7 +1881,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
         const uintptr_t dq_raw = reinterpret_cast<uintptr_t>(dq_acc.data_ptr<uint8_t>());
         float* dq_aligned = reinterpret_cast<float*>((dq_raw + 65535u) & ~uintptr_t(65535u));
 #if SCA_H36_FP16_DQ
-        auto h36_meta = EmptyCuda({h36_bytes}, at::kByte, q.device());
+        auto h36_meta = EmptyCuda({h36_partial_ints + h36_scale_floats}, at::kInt, q.device());
 #endif
         auto fused_meta = EmptyCuda({pair_ints + range_ints + slots * (turn_ints + 1)},
                                     at::kInt, q.device());
@@ -1911,10 +1896,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
             fm + pair_ints};
         fs.stripes = selected_stripes;
 #if SCA_H36_FP16_DQ
-        uint8_t* const h36_base = h36_meta.data_ptr<uint8_t>();
-        fs.h36_partials = reinterpret_cast<unsigned*>(h36_base);
-        fs.h36_shifts = reinterpret_cast<int8_t*>(h36_base + h36_partial_bytes);
-        fs.h36_do_nf = h36_base + h36_partial_bytes + h36_shift_bytes;
+        fs.h36_partials = reinterpret_cast<unsigned*>(h36_meta.data_ptr<int32_t>());
+        fs.h36_scales = reinterpret_cast<float*>(fs.h36_partials + h36_partial_ints);
 #endif
         CachedBwdSync& overlap = BwdSyncRef();
         const bool need_delta = !given_delta;
@@ -2071,7 +2054,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
   } else {
     // Run fused RowBounds(+TileBounds) + BuildKeyRangeAndLjf on a cached HIGH-PRIORITY metadata
     // stream so tiny metadata CTAs are scheduled immediately alongside DeltaVectorKernel, and
-    // reuse a dedicated cached dq_stream for dQ overlap.
+    // reuse a dedicated cached dq_stream so DqPipeTileCounter hits its cache with zero churn.
     bsync.Ensure(dev);
     C10_CUDA_CHECK(cudaEventRecord(bsync.start, stream));
     C10_CUDA_CHECK(cudaStreamWaitEvent(bsync.meta_stream, bsync.start, 0));
@@ -2229,11 +2212,6 @@ std::vector<at::Tensor> SoftDeltaPairBackward(
     return {};
   }
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream(q.get_device());
-  auto dq_counters = at::zeros({2}, q.options().dtype(at::kInt));
-  unsigned int* const dq_cnt_ptr =
-      reinterpret_cast<unsigned int*>(dq_counters.data_ptr<int32_t>());
-  g.umma.launch.dq_counter = dq_cnt_ptr;
-  s.umma.launch.dq_counter = dq_cnt_ptr + 1;
   LaunchSoftDeltaBackwardPhases(g.prepared.params, g.umma.launch, g.phases, s.prepared.params,
                                 s.umma.launch, s.phases, stream);
   g_backward_launches.fetch_add(1, std::memory_order_relaxed);

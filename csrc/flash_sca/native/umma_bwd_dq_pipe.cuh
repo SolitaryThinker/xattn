@@ -102,6 +102,10 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <map>          // the tile counter's per-(device, stream) table
+#include <mutex>        //   ... and the lock that guards it
+#include <utility>
+
 #include "flash_sca/native/bwd_pipe_host.h"
 #include "flash_sca/native/tma_load.cuh"
 #include "flash_sca/native/umma_bwd_dq.cuh"
@@ -861,7 +865,7 @@ const uint32_t dst =
         (live && p.lse_in != nullptr)
             ? p.lse_in[(b * p.query_heads + hq) * p.q_length + i]
             : -INFINITY;
-    const bool lse_ok = live && !isinf(lse_i);
+    const bool lse_ok = live && lse_i > -INFINITY && lse_i < INFINITY;
     const float lse_log2 = lse_ok ? lse_i * kDqLog2e : INFINITY;
     float delta = 0.f;
     if (lse_ok && p.delta != nullptr) {
@@ -1713,7 +1717,7 @@ __global__ void __launch_bounds__(FlatPlan<kD, kDv>::kThreads, 1) DqFlatKernel(
       r.bd = r.in ? detail::RowBounds(p, r.b, r.i) : detail::Bounds{INT_MAX, -1};
       const bool live = r.in && r.bd.lo <= r.bd.hi;
       const float lse_i = live ? lse_raw : -INFINITY;
-      r.lse_ok = live && !isinf(lse_i);
+      r.lse_ok = live && lse_i > -INFINITY && lse_i < INFINITY;
       r.lse_log2 = r.lse_ok ? lse_i * kDqLog2e : INFINITY;
       r.delta = r.lse_ok ? delta_raw : 0.f;
       return r;
@@ -1974,20 +1978,39 @@ bool CanLaunchUmmaDqPipe(const UmmaLaunchParams& lp) {
   return smem_cap >= Pl::kSmemBytes;
 }
 
-// Per-invocation stream-ordered fallback counter used only when a direct native caller does not
-// supply lp.dq_counter (host.cc always supplies a per-launch counter). Uses cudaMallocAsync /
-// cudaFreeAsync on the launch stream so there is zero static CUDA state, zero shutdown lifetime
-// hazard, zero leak, and zero cross-stream or multi-thread counter collision.
-struct ScopedDqPipeCounter {
-  unsigned int* ptr = nullptr;
-  cudaStream_t stream = nullptr;
-  bool owned = false;
-  ~ScopedDqPipeCounter() {
-    if (owned && ptr != nullptr) {
-      (void)cudaFreeAsync(ptr, stream);
+// The persistent leaf's tile counter and its CTA count.
+// The counter is reset on the call's stream before the launch (one 4-byte memset, no host wait).
+//
+// One counter per (device, stream) pair, and never shared: a call resets its counter and its grid
+// consumes it, so two calls that can overlap must not draw from the same word. Keying by the pair
+// both prevents that and fixes the device: an allocation is made on the device the call runs on and
+// is only ever handed back to a call on that same device, so one process driving two GPUs never
+// passes a pointer from one device's context to the other's kernel. Slots are kept for the life of
+// the process (4 bytes each) and looked up by the pair, so nothing is ever reused and no bound on
+// concurrent calls has to be argued. Reset here rather than in the preprocessing launch: this file
+// launches nothing else, and the preprocessing kernel belongs to the metadata line.
+inline unsigned int* DqPipeTileCounter(cudaStream_t stream) {
+  static std::mutex ring_mutex;
+  static std::map<std::pair<int, cudaStream_t>, unsigned int*> ring;
+  int device = 0;
+  const cudaError_t d = cudaGetDevice(&device);
+  if (d != cudaSuccess) dq_detail::RaiseCuda("flash_sca native bwd dQ pipe: cudaGetDevice", d);
+  unsigned int* p = nullptr;
+  {
+    const std::lock_guard<std::mutex> lock(ring_mutex);
+    unsigned int*& slot = ring[std::make_pair(device, stream)];
+    if (slot == nullptr) {
+      const cudaError_t a = cudaMalloc(reinterpret_cast<void**>(&slot), sizeof(unsigned int));
+      if (a != cudaSuccess) dq_detail::RaiseCuda("flash_sca native bwd dQ pipe: tile counter", a);
     }
+    p = slot;
   }
-};
+  const cudaError_t z = cudaMemsetAsync(p, 0, sizeof(unsigned int), stream);
+  if (z != cudaSuccess) {
+    dq_detail::RaiseCuda("flash_sca native bwd dQ pipe: tile counter reset", z);
+  }
+  return p;
+}
 
 // The SMs of the device this call runs on, read once: the persistent grid is one CTA per SM (two
 // where the bucket's map admits a second CTA), capped by the number of tiles.
@@ -2024,20 +2047,7 @@ void LaunchDqPipeKernel(const UmmaLaunchParams& lp, cudaStream_t stream) {
   int blocks = DqPipeSmCount() * (Pl::kTwoCta ? 2 : 1);
   if (blocks > total_tiles) blocks = total_tiles;
   if (blocks < 1) blocks = 1;
-  ScopedDqPipeCounter owned_counter;
-  unsigned int* counter = lp.dq_counter;
-  if (counter == nullptr) {
-    const cudaError_t a =
-        cudaMallocAsync(reinterpret_cast<void**>(&owned_counter.ptr), sizeof(unsigned int), stream);
-    if (a != cudaSuccess) dq_detail::RaiseCuda("flash_sca native bwd dQ pipe: tile counter", a);
-    owned_counter.stream = stream;
-    owned_counter.owned = true;
-    const cudaError_t z = cudaMemsetAsync(owned_counter.ptr, 0, sizeof(unsigned int), stream);
-    if (z != cudaSuccess) {
-      dq_detail::RaiseCuda("flash_sca native bwd dQ pipe: tile counter reset", z);
-    }
-    counter = owned_counter.ptr;
-  }
+  unsigned int* const counter = (lp.dq_counter != nullptr) ? lp.dq_counter : DqPipeTileCounter(stream);
   const dim3 grid(static_cast<unsigned>(blocks));
   if constexpr (FlatPlan<kD, kDv>::kUseTmaDqStore) {
     if (DqFlatEnabled() && p.delta != nullptr && lp.maps.has_dq_map) {
