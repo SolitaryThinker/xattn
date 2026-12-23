@@ -50,11 +50,11 @@ __device__ __forceinline__ uint32_t Mapa(uint32_t addr, uint32_t rank) {
   return r;
 }
 __device__ __forceinline__ void ArriveCluster(uint32_t cluster_addr) {
-  // Default semantics (CUTLASS ClusterBarrier::arrive(cta_id)): .release.cluster would also wait
-  // for the thread's in-flight global loads (w03, M86); TMEM hand-offs are ordered by
-  // tcgen05.wait + fence::before_thread_sync. Measured: the .release.cluster form made the
-  // kernel 2.05x slower (J224: bbq_mean_fwd 2.65 -> 1.29 ms).
-  asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" ::"r"(cluster_addr) : "memory");
+  // Explicit cluster-scoped relaxed arrival for TMEM / barrier-only cross-CTA handoffs:
+  // satisfies PTX cluster-scope composition with tcgen05 fences without .release.cluster's
+  // global-load drain stall (measured 2.05x slower when .release.cluster was used everywhere).
+  asm volatile("mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%0];" ::"r"(cluster_addr)
+               : "memory");
 }
 // Release form, for the tile ring: the peer reads what st.shared::cluster wrote before it.
 __device__ __forceinline__ void ArriveClusterRelease(uint32_t cluster_addr) {
@@ -162,19 +162,22 @@ struct Pair2Plan {
   static constexpr int kBarP = kBarS + 1;
   static constexpr int kBarPv = kBarP + 1;
   static constexpr int kBarSC = kBarPv + 1;
-  static constexpr int kBarCount = kBarSC + 1;
+  static constexpr int kBarNf = kBarSC + 1;            // kVS slots (matches V stage ring)
+  static constexpr int kBarVScanReq = kBarNf + kVS;
+  static constexpr int kBarVScanDone = kBarVScanReq + 1;
+  static constexpr int kBarCount = kBarVScanDone + 1;
   static constexpr int kBarOff = kVOff + kVS * kVStageBytes;
   static constexpr int kSlotOff = kBarOff + ((kBarCount * 8 + 15) / 16) * 16;
   static constexpr int kTileRingOff = kSlotOff + 16;
-  static constexpr int kSmemBytes = kTileRingOff + 4 * static_cast<int>(sizeof(PersistTileInfo));
+  static constexpr int kNfOff = kTileRingOff + 4 * static_cast<int>(sizeof(PersistTileInfo));
+  static constexpr int kPeerNfOff = kNfOff + kVS * 8;
+  static constexpr int kScanStOff = kPeerNfOff + 8;
+  static constexpr int kSmemBytes = kScanStOff + 8;
   static_assert(kQhCol + 8 * kQhSteps <= kAllocCols, "TMEM budget");
   static_assert(kCtasPerSm * (kSmemBytes + 1024) <= 233472, "2-CTA/SM SMEM budget");
   static_assert(kPipeRows * 128 * 2 <= kVS * kVStageBytes, "O stage fits in sv");
   static_assert(sizeof(PersistTileInfo) % 4 == 0, "tile info copied as words");
 };
-
-static __device__ unsigned int g_pair2_work_counter = 0u;
-static __device__ unsigned int g_pair2_done_ctas = 0u;
 
 // The work tile of id work_id over (b, qt, kvh, head pair): DecodePersistWork's order with the
 // group halved; .hq is the pair's first head (CTA r takes hq + r).
@@ -218,7 +221,7 @@ __device__ __forceinline__ PersistTileInfo BuildPair2SingleTile(const UmmaLaunch
   }
   const int t0 = min_lo / 64;
   const int n = (min_lo <= max_hi && t0 <= t1) ? (t1 - t0 + 1) : 0;
-  return PersistTileInfo{b, qt, hq, kvh, t0, t1, n, max_lo, min_hi, 1};
+  return PersistTileInfo{b, qt, hq, kvh, t0, t1, n, max_lo, min_hi, 1, max_lo, min_hi};
 }
 
 // Decode a cta_group::2 work item into per-CTA tile descriptors (ti0 for rank 0, ti1 for rank 1).
@@ -339,12 +342,18 @@ __device__ __forceinline__ void DecodePair2WorkBoth(const UmmaLaunchParams& lp, 
     } else {
       ti0.n = ti1.n = 0;
     }
+    const int pmlo = max(ti0.max_lo, ti1.max_lo);
+    const int pmhi = min(ti0.min_hi, ti1.min_hi);
+    ti0.pair_max_lo = ti1.pair_max_lo = pmlo;
+    ti0.pair_min_hi = ti1.pair_min_hi = pmhi;
   } else {
     // Dummy CTA 1: shares CTA 0's K/V schedule for cta_group::2 MMA, skips O/LSE writes.
     ti1 = ti0;
     ti1.qt = qt1;
     ti1.max_lo = INT_MAX;
     ti1.min_hi = -1;
+    ti0.pair_max_lo = ti1.pair_max_lo = INT_MAX;
+    ti0.pair_min_hi = ti1.pair_min_hi = -1;
   }
 }
 
@@ -446,59 +455,223 @@ __device__ __forceinline__ void Ld32Max(uint32_t addr, float (&v)[64], float& ra
 #endif
 }
 
+// Flags any non-finite V element OR huge finite V that could overflow FP32 PV accumulation
+// or output rounding (BF16: |V| >= 2^90 [0x6c80]; FP16: |V| >= 32768 [0x7800]).
+// When zero, PipeForwardPair2Kernel can run the pure 26245e7 fast path with ZERO cold CALLs.
+template <class E>
+__device__ __forceinline__ uint32_t VSpecialMask2(uint32_t w);
+template <>
+__device__ __forceinline__ uint32_t VSpecialMask2<__nv_bfloat16>(uint32_t w) {
+  return ((w & 0x7fff7fffu) + 0x13801380u) & 0x80008000u;
+}
+template <>
+__device__ __forceinline__ uint32_t VSpecialMask2<__half>(uint32_t w) {
+  return ((w & 0x7fff7fffu) + 0x08000800u) & 0x80008000u;
+}
+
+// Fast on-stream pre-scan of V (and prev_v when present) into a pre-zeroed single word `v_has_nf`.
+// When V is finite & bounded (all standard training/inference steps), PipeForwardPair2Kernel runs
+// the exact 26245e7 fast body with zero cold CALLs; PipeForwardPair2SlowKernel exits in ~2.5 us.
+template <class E>
+__global__ void __launch_bounds__(256)
+    ScanVHasNonFiniteKernel(const Params p, unsigned int* __restrict__ v_has_nf) {
+  uint32_t nf = 0u;
+  auto scan_operand = [&](const Operand& op, int64_t len) {
+    if (len <= 0 || op.ptr == nullptr) return;
+    const int64_t dv = p.value_dim;
+    const int64_t hkv = p.kv_heads;
+    const int64_t B = p.batch;
+    const bool contig =
+        (hkv <= 1 || op.head_stride == dv) &&
+        (len <= 1 || op.row_stride == hkv * dv) &&
+        (B <= 1 || op.batch_stride == len * hkv * dv);
+    const int64_t total_elems = B * len * hkv * dv;
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(op.ptr) & 15u) == 0u);
+    if (contig && aligned16 && (total_elems & 7) == 0) {
+      const uint4* __restrict__ ptr = static_cast<const uint4*>(op.ptr);
+      const int64_t n4 = total_elems >> 3;
+      const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+      int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+      for (; i + 3 * stride < n4; i += 4 * stride) {
+        const uint4 a = __ldg(ptr + i);
+        const uint4 b = __ldg(ptr + i + stride);
+        const uint4 c = __ldg(ptr + i + 2 * stride);
+        const uint4 d = __ldg(ptr + i + 3 * stride);
+        nf |= VSpecialMask2<E>(a.x) | VSpecialMask2<E>(a.y) | VSpecialMask2<E>(a.z) | VSpecialMask2<E>(a.w) |
+              VSpecialMask2<E>(b.x) | VSpecialMask2<E>(b.y) | VSpecialMask2<E>(b.z) | VSpecialMask2<E>(b.w) |
+              VSpecialMask2<E>(c.x) | VSpecialMask2<E>(c.y) | VSpecialMask2<E>(c.z) | VSpecialMask2<E>(c.w) |
+              VSpecialMask2<E>(d.x) | VSpecialMask2<E>(d.y) | VSpecialMask2<E>(d.z) | VSpecialMask2<E>(d.w);
+      }
+      for (; i < n4; i += stride) {
+        const uint4 a = __ldg(ptr + i);
+        nf |= VSpecialMask2<E>(a.x) | VSpecialMask2<E>(a.y) | VSpecialMask2<E>(a.z) | VSpecialMask2<E>(a.w);
+      }
+    } else {
+      const auto* __restrict__ ptr = static_cast<const uint16_t*>(op.ptr);
+      const int64_t n_rows = B * len * hkv;
+      for (int64_t row_idx = blockIdx.x; row_idx < n_rows; row_idx += gridDim.x) {
+        const int64_t b_i = row_idx / (len * hkv);
+        const int64_t rem = row_idx % (len * hkv);
+        const int64_t r_i = rem / hkv;
+        const int64_t h_i = rem % hkv;
+        const uint16_t* row_p =
+            ptr + b_i * op.batch_stride + r_i * op.row_stride + h_i * op.head_stride;
+        for (int64_t d = threadIdx.x; d < dv; d += blockDim.x) {
+          nf |= VSpecialMask2<E>(static_cast<uint32_t>(row_p[d]));
+        }
+      }
+    }
+  };
+  if (p.prev_length > 0) scan_operand(p.prev_v, p.prev_length);
+  if (p.k_length > 0) scan_operand(p.v, p.k_length);
+  if (__any_sync(0xffffffffu, nf != 0u) && (threadIdx.x & 31) == 0) {
+    atomicOr(v_has_nf, 1u);
+  }
+}
+
+__device__ __noinline__ static void Pair2ClearNegZeroTmem(uint32_t tmem_base, bool clear) {
+#pragma unroll 1
+  for (int x = 0; x < 64; ++x) {
+    const uint32_t bits = __float_as_uint(Ld1(tmem_base + static_cast<uint32_t>(x)));
+    const uint32_t fixed = (clear && bits == 0x80000000u) ? 0u : bits;
+    St1(tmem_base + static_cast<uint32_t>(x), __uint_as_float(fixed));
+  }
+  TmemWaitSt();
+}
+
+template <class E>
+__device__ __noinline__ static void Pair2MmaRank0ScanV(
+    unsigned char* sv_stage, int st, int lane, uint32_t peer_scan_st, uint32_t peer_scan_req,
+    uint32_t peer_sm_nf, uint32_t peer_nf_bar0, uint32_t bar_scan_done, uint32_t scan_ph,
+    const uint64_t* peer_nf_mask, uint64_t* sm_nf_mask, uint32_t bar_nf_st) {
+  if (lane == 0) {
+    StCluster(peer_scan_st, static_cast<uint32_t>(st));
+    ArriveClusterRelease(peer_scan_req);
+  }
+  __syncwarp();
+  const ulonglong2 nfm0 = WarpScanSanitizeVOut<E, Pair2Plan::kKeys, 1>(sv_stage, lane);
+  WaitC(bar_scan_done, scan_ph);
+  if (lane == 0) {
+    const uint64_t nfm_combined = nfm0.x | *peer_nf_mask;
+    sm_nf_mask[st] = nfm_combined;
+    StCluster(peer_sm_nf + 8u * static_cast<uint32_t>(st),
+              static_cast<uint32_t>(nfm_combined & 0xffffffffull));
+    StCluster(peer_sm_nf + 8u * static_cast<uint32_t>(st) + 4u,
+              static_cast<uint32_t>(nfm_combined >> 32));
+  }
+  __syncwarp();
+  Arrive(bar_nf_st);
+  if (lane == 0) {
+    ArriveClusterRelease(peer_nf_bar0 + 8u * static_cast<uint32_t>(st));
+  }
+  __syncwarp();
+}
+
+template <class E, int kOCols>
+__device__ __noinline__ static void Pair2FixupNonFiniteV(
+    const Params& p, int b, int kvh, int kb, uint32_t lane_base, uint32_t tbase,
+    uint32_t p_col, uint32_t o_col, uint64_t hit) {
+  const uint32_t hit_lo_u = __reduce_or_sync(0xffffffffu, static_cast<uint32_t>(hit));
+  const uint32_t hit_hi_u = __reduce_or_sync(0xffffffffu, static_cast<uint32_t>(hit >> 32));
+  uint64_t m_all = (static_cast<uint64_t>(hit_hi_u) << 32) | hit_lo_u;
+  while (m_all != 0ull) {
+    const int k = __ffsll(static_cast<long long>(m_all)) - 1;
+    m_all &= m_all - 1ull;
+    const uint32_t pw = __float_as_uint(Ld1(lane_base | (tbase + p_col + static_cast<uint32_t>(k >> 1))));
+    const bool mine = ((hit >> k) & 1ull) != 0ull;
+    const float pval = mine
+        ? UnpackBits16<E>(static_cast<uint16_t>((k & 1) ? (pw >> 16) : (pw & 0xffffu)))
+        : 0.f;
+    const E* const vrow = mine ? OrigVRowPtr<E>(p, b, kvh, kb + k) : nullptr;
+#pragma unroll 1
+    for (int col = 0; col < kOCols; ++col) {
+      float acc = Ld1(lane_base | (tbase + o_col + static_cast<uint32_t>(col)));
+      if (vrow != nullptr && col < p.value_dim) {
+        const float vv = ElemToFloat<E>(vrow[col]);
+        if (!isfinite(vv)) acc = fmaf(pval, vv, acc);
+      }
+      St1(lane_base | (tbase + o_col + static_cast<uint32_t>(col)), acc);
+    }
+  }
+  TmemWaitSt();
+  TmemFenceBeforeSync();
+}
+
+// Cold slow-path entry kernel launched right after PipeForwardPair2Kernel on the same stream
+// (zero host sync, 100% CUDA-Graph safe). Exits in ~2.5 us before MbarInit/ClusterSync/TmemAlloc2
+// when V is finite & bounded and |scale_log2| < 2^16; handles 100% of non-finite V, huge V
+// overflow recovery, and extreme scale_log2 when use_slow is true.
 template <class E, int kLdRedMode>
 __global__ void __launch_bounds__(32 * 6, 2)
-    PipeForwardPair2Kernel(const __grid_constant__ UmmaLaunchParams lp, const float rescale_thr,
-                           const int total_tiles) {
+    PipeForwardPair2SlowKernel(const __grid_constant__ UmmaLaunchParams lp, const float rescale_thr,
+                               const int total_tiles) {
   static_assert(kLdRedMode >= 0 && kLdRedMode <= 2, "Invalid Pair2 load-reduction mode");
   using Pl = Pair2Plan;
   constexpr int kCols = 64;
   constexpr int kOCols = 128;
   const Params& p = lp.params;
-  extern __shared__ __align__(1024) unsigned char smem[];
+  const bool use_slow =
+      ((lp.maps.v_has_nf != nullptr) ? (__ldg(lp.maps.v_has_nf) != 0u) : true) ||
+      ((lp.maps.fwd_overflow_flag != nullptr) ? (__ldg(lp.maps.fwd_overflow_flag) != 0u) : false) ||
+      !isfinite(p.scale_log2) || fabsf(p.scale_log2) >= 65536.f;
+  if (__builtin_expect(!use_slow, 1)) return;
 
+  extern __shared__ __align__(1024) unsigned char smem[];
   unsigned char* const sq = smem + Pl::kQOff;
   unsigned char* const sk = smem + Pl::kKOff;
   unsigned char* const sv = smem + Pl::kVOff;
   const uint32_t bar0 = SmemAddr(smem + Pl::kBarOff);
   uint32_t* const tmem_slot = reinterpret_cast<uint32_t*>(smem + Pl::kSlotOff);
   PersistTileInfo* const tile_ring = reinterpret_cast<PersistTileInfo*>(smem + Pl::kTileRingOff);
+  uint64_t* const sm_nf_mask = reinterpret_cast<uint64_t*>(smem + Pl::kNfOff);
+  uint64_t* const peer_nf_mask = reinterpret_cast<uint64_t*>(smem + Pl::kPeerNfOff);
+  int32_t* const scan_st_slot = reinterpret_cast<int32_t*>(smem + Pl::kScanStOff);
 
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const uint32_t rank = ClusterRank() & 1u;
   auto bar = [&](int idx) -> uint32_t { return bar0 + 8u * static_cast<uint32_t>(idx); };
-  // The leader's copy of a barrier, as a shared::cluster address.
   auto lbar = [&](int idx) -> uint32_t { return Mapa(bar(idx), 0u); };
 
-  if (warp == Pl::kMmaWarp) {
-    if (lane == 0) {
-      if ((SmemAddr(smem) & 1023u) != 0u) __trap();
-      for (int x = 0; x < Pl::kBarCount; ++x) {
-        const bool is_p = x == Pl::kBarP || x == Pl::kBarSC;
-        MbarInit(bar(x), is_p ? 2 * Pl::kSmWarps : 1);
+  if (warp == Pl::kMmaWarp && lane == 0) {
+    if ((SmemAddr(smem) & 1023u) != 0u) __trap();
+    for (int x = 0; x < Pl::kBarCount; ++x) {
+      int cnt = 1;
+      if (x == Pl::kBarP || x == Pl::kBarSC) {
+        cnt = 2 * Pl::kSmWarps;
+      } else if (x == Pl::kBarOStoreDone) {
+        cnt = Pl::kSmThreads;
+      } else if (x >= Pl::kBarVFull && x < Pl::kBarVFull + Pl::kVS) {
+        cnt = (rank == 0) ? 2 : 1;
+      } else if (x >= Pl::kBarNf && x < Pl::kBarNf + Pl::kVS) {
+        cnt = (rank == 0) ? 32 : 33;
       }
-      MbarInitFence();
+      MbarInit(bar(x), cnt);
     }
-    __syncwarp();
+    MbarInitFence();
+  }
+  __syncthreads();
+  ClusterSync();
+  if (warp == Pl::kMmaWarp) {
     TmemAlloc2(Pl::kAllocCols, tmem_slot);
     TmemRelinquish2();
   }
   TmemFenceBeforeSync();
-  ClusterSync();  // barriers of both CTAs initialised before any remote arrive / TMA / commit
+  __syncthreads();
+  ClusterSync();
   TmemFenceAfterSync();
   const uint32_t tbase = *tmem_slot & 0x1FFu;
 
   if (warp == Pl::kProducerWarp) {
-    // ------------------------------------------------------------ TMA producer (both CTAs)
     if (lane == 0) {
       RingPos<Pl::kKS> k_pos;
       RingPos<Pl::kVS> v_pos;
       int k_step = 0;
       int v_step = 0;
+      int tiles_run = 0;
       unsigned int* const cnt_ptr =
-          (lp.maps.fwd_counter != nullptr) ? lp.maps.fwd_counter : &g_pair2_work_counter;
+          (lp.maps.fwd_slow_counter != nullptr) ? lp.maps.fwd_slow_counter : lp.maps.fwd_counter;
       for (int tile_t = 0;; ++tile_t) {
         const int slot = tile_t & 3;
         PersistTileInfo ti;
@@ -512,10 +685,6 @@ __global__ void __launch_bounds__(32 * 6, 2)
           } else {
             DecodePair2WorkBoth(lp, wid, ti, ti1);
           }
-          // The 4-slot ring has no empty barrier: slot t is rewritten for tile t + 4 only after
-          // this producer passed QEmpty(t + 3) (the last S of tile t + 3 issued, so both CTAs'
-          // softmax warps arrived P for tile t + 2 and had read slot t long before) and its own
-          // OStoreDone(t + 2). A deeper tile prefetch must add a ring-empty barrier.
           tile_ring[slot] = ti;
           const uint32_t* const w = reinterpret_cast<const uint32_t*>(&ti1);
           const uint32_t peer_ring = Mapa(SmemAddr(&tile_ring[slot]), 1u);
@@ -530,6 +699,7 @@ __global__ void __launch_bounds__(32 * 6, 2)
           ti = tile_ring[slot];
         }
         if (ti.valid == 0) break;
+        ++tiles_run;
         const int hq = ti.hq;
 
         if (ti.n <= 0 && tile_t > 0) {
@@ -572,6 +742,10 @@ __global__ void __launch_bounds__(32 * 6, 2)
           unsigned char* const dst = sv + v_pos.st * Pl::kVStageBytes;
           if (rank == 0) {
             MbarArriveExpectTx(bar(Pl::kBarVFull + v_pos.st), 2 * Pl::kVStageBytes);
+          } else if (tile_t > 0 && j == 0) {
+            ArriveClusterRelease(lbar(Pl::kBarVFull + v_pos.st));
+          } else {
+            ArriveCluster(lbar(Pl::kBarVFull + v_pos.st));
           }
           TmaLoad4D2(dst, vmap, lbar(Pl::kBarVFull + v_pos.st), 64 * static_cast<int>(rank), ti.kvh,
                      row0, ti.b);
@@ -581,7 +755,6 @@ __global__ void __launch_bounds__(32 * 6, 2)
 
         int jk = 0;
         for (; jk < ti.n && jk < Pl::kKS - 1; ++jk) load_k(jk);
-        // sv stages this CTA's previous O tile: wait for its TMA store to have read it.
         if (ti.n > 0 && tile_t > 0) {
           WaitC(bar(Pl::kBarOStoreDone), static_cast<uint32_t>((tile_t - 1) & 1));
         }
@@ -593,10 +766,691 @@ __global__ void __launch_bounds__(32 * 6, 2)
           load_v(j);
         }
       }
+      if (tiles_run > 0) {
+        WaitC(bar(Pl::kBarQEmpty), static_cast<uint32_t>((tiles_run - 1) & 1));
+      }
+      const int k_rem = k_step < Pl::kKS ? k_step : Pl::kKS;
+      for (int rem = 0; rem < k_rem; ++rem) {
+        const int s_idx = k_step - k_rem + rem;
+        WaitC(bar(Pl::kBarKEmpty + (s_idx % Pl::kKS)),
+              static_cast<uint32_t>((s_idx / Pl::kKS) & 1));
+      }
+      const int v_rem = v_step < Pl::kVS ? v_step : Pl::kVS;
+      for (int rem = 0; rem < v_rem; ++rem) {
+        const int s_idx = v_step - v_rem + rem;
+        WaitC(bar(Pl::kBarVEmpty + (s_idx % Pl::kVS)),
+              static_cast<uint32_t>((s_idx / Pl::kVS) & 1));
+      }
     }
     __syncwarp();
   } else if (warp == Pl::kMmaWarp) {
-    // ------------------------------------------------------------ MMA issuer (leader only)
+    if (rank == 0) {
+      const int fmt = ElemTraits<E>::kFormat;
+      const uint32_t s_idesc = MakeInstrDesc(fmt, 2 * kPipeRows, Pl::kKeys, 0, 0);
+      const uint32_t pv_idesc = MakeInstrDesc(fmt, 2 * kPipeRows, kOCols, 0, 1);
+      const uint64_t q_desc = MakeSmemDesc(SmemAddr(sq)).value;
+      const uint64_t k_desc0 = MakeSmemDesc(SmemAddr(sk)).value;
+      const uint64_t v_desc0 =
+          MakeSmemDesc(SmemAddr(sv), static_cast<uint32_t>(Pl::kKeys * 8), 64u).value;
+      RingPos<Pl::kKS> s_k;
+      RingPos<Pl::kVS> p_v;
+      uint32_t p_ph = 0;
+      uint32_t scan_ph = 0;
+      int s_step = 0;
+      const uint32_t peer_scan_st = Mapa(SmemAddr(scan_st_slot), 1u);
+      const uint32_t peer_scan_req = Mapa(bar(Pl::kBarVScanReq), 1u);
+      const uint32_t peer_sm_nf = Mapa(SmemAddr(sm_nf_mask), 1u);
+      const uint32_t peer_nf_bar0 = Mapa(bar(Pl::kBarNf), 1u);
+
+      auto issue_s = [&](bool is_last_s) {
+        const int st = s_k.st;
+        WaitC(bar(Pl::kBarKFull + st), s_k.ph);
+        if (s_step >= 1) WaitC(bar(Pl::kBarSC), static_cast<uint32_t>((s_step - 1) & 1));
+        TmemFenceAfterSync();
+        __syncwarp();
+        const uint64_t kd = k_desc0 + static_cast<uint64_t>(st * (Pl::kKStageBytes >> 4));
+        if (ElectOne()) {
+#pragma unroll
+          for (int kk = 0; kk < 8; ++kk) {
+            const int slab = kk >> 2, within = kk & 3;
+            const uint64_t bd =
+                kd + static_cast<uint64_t>((slab * Pl::kKSlabBytes + within * 32) >> 4);
+            if (kk < Pl::kQhSteps) {
+              MmaTs2(tbase + Pl::kSCol, tbase + Pl::kQhCol + 8u * static_cast<uint32_t>(kk), bd,
+                     s_idesc, kk == 0 ? 0u : 1u);
+            } else {
+              const uint64_t ad =
+                  q_desc + static_cast<uint64_t>((slab * Pl::kQSlabBytes + within * 32) >> 4);
+              MmaSs2(tbase + Pl::kSCol, ad, bd, s_idesc, 1u);
+            }
+          }
+          Commit2(bar(Pl::kBarKEmpty + st));
+          Commit2(bar(Pl::kBarS));
+          if (is_last_s) Commit2(bar(Pl::kBarQEmpty));
+        }
+        __syncwarp();
+        s_k.Next();
+        ++s_step;
+      };
+      auto issue_pv = [&](int j_tile, bool pair_full) {
+        const int st = p_v.st;
+        if (!pair_full) {
+          WaitC(bar(Pl::kBarVFull + st), p_v.ph);
+          Pair2MmaRank0ScanV<E>(sv + st * Pl::kVStageBytes, st, lane, peer_scan_st, peer_scan_req,
+                                peer_sm_nf, peer_nf_bar0, bar(Pl::kBarVScanDone), scan_ph,
+                                peer_nf_mask, sm_nf_mask, bar(Pl::kBarNf + st));
+          scan_ph ^= 1u;
+          WaitC(bar(Pl::kBarP), p_ph);
+        } else {
+          WaitC(bar(Pl::kBarP), p_ph);
+          WaitC(bar(Pl::kBarVFull + st), p_v.ph);
+        }
+        TmemFenceAfterSync();
+        __syncwarp();
+        const uint64_t vd = v_desc0 + static_cast<uint64_t>(st * (Pl::kVStageBytes >> 4));
+        if (ElectOne()) {
+#pragma unroll
+          for (int kk = 0; kk < Pl::kKeys / 16; ++kk) {
+            MmaTs2(tbase + Pl::kOCol, PCol<4, kCols>(tbase + Pl::kPCol, kk),
+                   vd + static_cast<uint64_t>((kk * 16 * 128) >> 4), pv_idesc,
+                   (j_tile == 0 && kk == 0) ? 0u : 1u);
+          }
+          Commit2(bar(Pl::kBarVEmpty + st));
+          Commit2(bar(Pl::kBarPv));
+        }
+        __syncwarp();
+        p_v.Next();
+        p_ph ^= 1u;
+      };
+
+      for (int tile_t = 0;; ++tile_t) {
+        const int slot = tile_t & 3;
+        WaitC(bar(Pl::kBarTile + slot), static_cast<uint32_t>((tile_t >> 2) & 1));
+        const PersistTileInfo ti = tile_ring[slot];
+        if (ti.valid == 0) break;
+        const int n = ti.n;
+        WaitC(bar(Pl::kBarQ), static_cast<uint32_t>(tile_t & 1));
+        if (n <= 0) {
+          if (lane == 0) {
+            Arrive(bar(Pl::kBarQEmpty));
+            ArriveCluster(Mapa(bar(Pl::kBarQEmpty), 1u));
+            Arrive(bar(Pl::kBarPv));
+            ArriveCluster(Mapa(bar(Pl::kBarPv), 1u));
+          }
+          __syncwarp();
+          continue;
+        }
+        TmemFenceAfterSync();
+        __syncwarp();
+        if (ElectOne()) {
+#pragma unroll
+          for (int i = 0; i < Pl::kQhSteps; ++i) {
+            CopyQ2(tbase + Pl::kQhCol + 8u * static_cast<uint32_t>(i),
+                   q_desc + static_cast<uint64_t>((i * 32) >> 4));
+          }
+        }
+        __syncwarp();
+        issue_s(n == 1);
+        for (int j = 0; j < n; ++j) {
+          if (j + 1 < n) issue_s(j + 1 == n - 1);
+          const int kb = (ti.t1 - j) * Pl::kKeys;
+          const bool pair_full = (kb >= ti.pair_max_lo && kb + Pl::kKeys - 1 <= ti.pair_min_hi);
+          issue_pv(j, pair_full);
+        }
+      }
+      if (lane == 0) {
+        StCluster(peer_scan_st, static_cast<uint32_t>(-1));
+        ArriveClusterRelease(peer_scan_req);
+      }
+      __syncwarp();
+    } else {
+      uint32_t scan_ph = 0u;
+      const uint32_t lead_peer_nf = Mapa(SmemAddr(peer_nf_mask), 0u);
+      const uint32_t lead_done_bar = lbar(Pl::kBarVScanDone);
+      for (;;) {
+        WaitC(bar(Pl::kBarVScanReq), scan_ph);
+        scan_ph ^= 1u;
+        int st = 0;
+        if (lane == 0) st = *scan_st_slot;
+        st = __shfl_sync(0xffffffffu, st, 0);
+        if (st < 0) break;
+        const ulonglong2 nfm1 =
+            WarpScanSanitizeVOut<E, Pl::kKeys, 1>(sv + st * Pl::kVStageBytes, lane);
+        Arrive(bar(Pl::kBarNf + st));
+        if (lane == 0) {
+          StCluster(lead_peer_nf, static_cast<uint32_t>(nfm1.x & 0xffffffffull));
+          StCluster(lead_peer_nf + 4u, static_cast<uint32_t>(nfm1.x >> 32));
+          ArriveClusterRelease(lead_done_bar);
+        }
+        __syncwarp();
+      }
+    }
+  } else {
+    const int g = warp;
+    const int row = 32 * g + lane;
+    const uint32_t lane_base = static_cast<uint32_t>(32 * g) << 16;
+    const float sl2 = p.scale_log2;
+    const float2 sl2x2 = make_float2(sl2, sl2);
+    const bool vec_v = (p.value_dim == kOCols);
+    const uint32_t scol = tbase + Pl::kSCol;
+    const uint32_t lead_sc = lbar(Pl::kBarSC);
+    const uint32_t lead_p = lbar(Pl::kBarP);
+    auto warp_arrive = [&](uint32_t cluster_bar) {
+      TmemFenceBeforeSync();
+      __syncwarp();
+      if (lane == 0) ArriveCluster(cluster_bar);
+    };
+
+    uint32_t s_ph = 0;
+    uint32_t pv_ph = 0;
+    uint32_t nf_ph_mask = 0u;
+    RingPos<Pl::kVS> nf_v;
+    bool have_prev = false;
+    bool prev_partial = false;
+    auto warp_arrive_p = [&]() {
+      TmemFenceBeforeSync();
+      __syncwarp();
+      if (lane == 0) {
+        if (rank == 1u && prev_partial) {
+          ArriveClusterRelease(lead_p);
+        } else {
+          ArriveCluster(lead_p);
+        }
+      }
+      prev_partial = false;
+    };
+
+    for (int tile_t = 0;; ++tile_t) {
+      const int slot = tile_t & 3;
+      WaitC(bar(Pl::kBarTile + slot), static_cast<uint32_t>((tile_t >> 2) & 1));
+      const PersistTileInfo ti = tile_ring[slot];
+      if (ti.valid == 0) break;
+      const int hq = ti.hq;
+
+      const int64_t i = static_cast<int64_t>(ti.qt) * kPipeRows + row;
+      const bool row_in_range = i < p.q_length;
+      const detail::Bounds bd = detail::RowBounds(p, ti.b, i);
+      const bool live = row_in_range && bd.lo <= bd.hi;
+
+      float m_used = -INFINITY;
+      float lsum = 0.f;
+      auto wait_prev_pv = [&]() {
+        if (have_prev) {
+          WaitC(bar(Pl::kBarPv), pv_ph);
+          pv_ph ^= 1u;
+          have_prev = false;
+          TmemFenceAfterSync();
+        }
+      };
+
+      for (int j = 0; j < ti.n; ++j) {
+        const int v_st = nf_v.st;
+        nf_v.Next();
+        const int kb = (ti.t1 - j) * Pl::kKeys;
+        const bool pair_full = (kb >= ti.pair_max_lo && kb + Pl::kKeys - 1 <= ti.pair_min_hi);
+        WaitC(bar(Pl::kBarS), s_ph);
+        s_ph ^= 1u;
+        TmemFenceAfterSync();
+
+        bool use_full = (kb >= ti.max_lo && kb + Pl::kKeys - 1 <= ti.min_hi);
+        int lo_c = 0, hi_c = 63;
+        if (!use_full) {
+          lo_c = live ? bd.lo - kb : 1;
+          hi_c = live ? bd.hi - kb : 0;
+          if (__all_sync(0xffffffffu, !live || lo_c > 63 || hi_c < 0)) {
+            uint32_t pk[32];
+#pragma unroll
+            for (int k = 0; k < 32; ++k) pk[k] = 0u;
+            warp_arrive(lead_sc);
+            wait_prev_pv();
+            TmemStore32(lane_base | (tbase + Pl::kPCol), pk);
+            TmemWaitSt();
+            warp_arrive_p();
+            if (!pair_full) {
+              WaitC(bar(Pl::kBarNf + v_st), (nf_ph_mask >> v_st) & 1u);
+              nf_ph_mask ^= (1u << v_st);
+              prev_partial = true;
+            }
+            have_prev = true;
+            continue;
+          }
+          use_full = __all_sync(0xffffffffu, live && lo_c <= 0 && hi_c >= 63);
+        }
+
+        float s[kCols];
+        if constexpr (kLdRedMode == 0) {
+          Ld64(lane_base | scol, s);
+          warp_arrive(lead_sc);
+        }
+
+        uint32_t vis[2] = {0xffffffffu, 0xffffffffu};
+        float tmax = -INFINITY;
+        if (use_full) {
+          if constexpr (kLdRedMode == 0) {
+            float e0 = fmaxf(fmaxf(s[0], s[1]), s[2]);
+            float e1 = fmaxf(fmaxf(s[3], s[4]), s[5]);
+            float e2 = fmaxf(fmaxf(s[6], s[7]), s[8]);
+            float e3 = fmaxf(fmaxf(s[9], s[10]), s[11]);
+#pragma unroll
+            for (int c = 12; c < 60; c += 12) {
+              e0 = fmaxf(e0, fmaxf(fmaxf(s[c + 0], s[c + 1]), s[c + 2]));
+              e1 = fmaxf(e1, fmaxf(fmaxf(s[c + 3], s[c + 4]), s[c + 5]));
+              e2 = fmaxf(e2, fmaxf(fmaxf(s[c + 6], s[c + 7]), s[c + 8]));
+              e3 = fmaxf(e3, fmaxf(fmaxf(s[c + 9], s[c + 10]), s[c + 11]));
+            }
+            e0 = fmaxf(e0, fmaxf(s[60], s[61]));
+            e1 = fmaxf(e1, fmaxf(s[62], s[63]));
+            tmax = fmaxf(fmaxf(e0, e1), fmaxf(e2, e3)) * sl2;
+          } else if constexpr (kLdRedMode == 1) {
+            float raw_max;
+            Ld64Max(lane_base | scol, s, raw_max);
+            warp_arrive(lead_sc);
+            tmax = raw_max * sl2;
+          } else {
+            float raw_max0;
+            float raw_max1;
+            Ld32Max(lane_base | scol, s, raw_max0, raw_max1);
+            warp_arrive(lead_sc);
+            tmax = fmaxf(raw_max0, raw_max1) * sl2;
+          }
+        } else {
+          if constexpr (kLdRedMode != 0) {
+            Ld64(lane_base | scol, s);
+            warp_arrive(lead_sc);
+          }
+#pragma unroll
+          for (int w = 0; w < 2; ++w) {
+            const int lo = min(max(lo_c - 32 * w, 0), 32);
+            const int hi = min(max(hi_c - 32 * w, -1), 31);
+            vis[w] = lo > hi ? 0u : ((0xffffffffu >> (31 - hi)) & (0xffffffffu << lo));
+          }
+#pragma unroll
+          for (int c = 0; c < kCols; c += 2) {
+            const float2 x = Fmul2(make_float2(s[c], s[c + 1]), sl2x2);
+            s[c] = (vis[c / 32] & (1u << (c % 32))) ? x.x : -INFINITY;
+            s[c + 1] = (vis[c / 32] & (1u << ((c + 1) % 32))) ? x.y : -INFINITY;
+            tmax = fmaxf(tmax, fmaxf(s[c], s[c + 1]));
+          }
+        }
+
+        const bool vis_tile = tmax > -INFINITY;
+        const bool first = vis_tile && m_used == -INFINITY;
+        const bool need = vis_tile && !first && tmax > m_used + rescale_thr;
+        const bool any_need = __any_sync(0xffffffffu, need);
+        float alpha = 1.f;
+        if (any_need) {
+          const float a = Ex2(m_used - tmax);
+          alpha = need ? a : 1.f;
+        }
+        m_used = (first || need) ? tmax : m_used;
+        const float mneg = vis_tile ? -m_used : 0.f;
+        const float2 mx2 = make_float2(mneg, mneg);
+
+        uint32_t pk[32];
+        float2 acc0 = make_float2(0.f, 0.f), acc1 = make_float2(0.f, 0.f);
+        if (use_full) {
+#pragma unroll
+          for (int c = 0; c < kCols; c += 4) {
+            const float2 y01 = Ffma2(make_float2(s[c + 0], s[c + 1]), sl2x2, mx2);
+            const float2 y23 = Ffma2(make_float2(s[c + 2], s[c + 3]), sl2x2, mx2);
+            const float2 e01 = make_float2(Ex2(y01.x), Ex2(y01.y));
+            const float2 e23 = make_float2(Ex2(y23.x), Ex2(y23.y));
+            acc0 = Fadd2(acc0, e01);
+            acc1 = Fadd2(acc1, e23);
+            pk[c / 2] = PackOf<E>::Pack2(e01.x, e01.y);
+            pk[c / 2 + 1] = PackOf<E>::Pack2(e23.x, e23.y);
+          }
+        } else {
+#pragma unroll
+          for (int c = 0; c < kCols; c += 4) {
+            const float2 y01 = Fadd2(make_float2(s[c + 0], s[c + 1]), mx2);
+            const float2 y23 = Fadd2(make_float2(s[c + 2], s[c + 3]), mx2);
+            const float2 e01 = make_float2(Ex2(y01.x), Ex2(y01.y));
+            const float2 e23 = make_float2(Ex2(y23.x), Ex2(y23.y));
+            acc0 = Fadd2(acc0, e01);
+            acc1 = Fadd2(acc1, e23);
+            pk[c / 2] = PackOf<E>::Pack2(e01.x, e01.y);
+            pk[c / 2 + 1] = PackOf<E>::Pack2(e23.x, e23.y);
+          }
+        }
+        lsum = lsum * alpha + ((acc0.x + acc0.y) + (acc1.x + acc1.y));
+        wait_prev_pv();
+        TmemStore32(lane_base | (tbase + Pl::kPCol), pk);
+
+        if (any_need) {
+          const float a = need ? alpha : 1.f;
+          const bool clear = need && alpha == 0.f;
+          const bool any_clear = __any_sync(0xffffffffu, clear);
+          const float2 a2 = make_float2(a, a);
+#pragma unroll 1
+          for (int c = 0; c < kOCols; c += 64) {
+            float o[64];
+            Ld64(lane_base | (tbase + Pl::kOCol + c), o);
+            uint32_t w0[32], w1[32];
+#pragma unroll
+            for (int x = 0; x < 16; ++x) {
+              const float2 p0 = Fmul2(make_float2(o[2 * x], o[2 * x + 1]), a2);
+              const float2 p1 = Fmul2(make_float2(o[32 + 2 * x], o[32 + 2 * x + 1]), a2);
+              w0[2 * x] = __float_as_uint(p0.x);
+              w0[2 * x + 1] = __float_as_uint(p0.y);
+              w1[2 * x] = __float_as_uint(p1.x);
+              w1[2 * x + 1] = __float_as_uint(p1.y);
+            }
+            TmemStore32(lane_base | (tbase + Pl::kOCol + c), w0);
+            TmemStore32(lane_base | (tbase + Pl::kOCol + c + 32), w1);
+            if (__builtin_expect(any_clear, 0)) {
+              TmemWaitSt();
+              Pair2ClearNegZeroTmem(lane_base | (tbase + Pl::kOCol + c), clear);
+            }
+          }
+        }
+        TmemWaitSt();
+        warp_arrive_p();
+        have_prev = true;
+        if (!pair_full) {
+          WaitC(bar(Pl::kBarNf + v_st), (nf_ph_mask >> v_st) & 1u);
+          nf_ph_mask ^= (1u << v_st);
+          uint32_t nf_lo = 0u, nf_hi = 0u;
+          if (lane == 0) {
+            const uint64_t v = sm_nf_mask[v_st];
+            nf_lo = static_cast<uint32_t>(v & 0xffffffffull);
+            nf_hi = static_cast<uint32_t>(v >> 32);
+          }
+          nf_lo = __shfl_sync(0xffffffffu, nf_lo, 0);
+          nf_hi = __shfl_sync(0xffffffffu, nf_hi, 0);
+          const uint64_t nfm =
+              (static_cast<uint64_t>(nf_hi) << 32) | static_cast<uint64_t>(nf_lo);
+          if (__builtin_expect(nfm != 0ull, 0)) {
+            const uint64_t row_vis =
+                (static_cast<uint64_t>(vis[1]) << 32) | static_cast<uint64_t>(vis[0]);
+            const uint64_t hit = row_vis & nfm;
+            if (__any_sync(0xffffffffu, hit != 0ull)) {
+              wait_prev_pv();
+              Pair2FixupNonFiniteV<E, kOCols>(p, ti.b, ti.kvh, kb, lane_base, tbase,
+                                              Pl::kPCol, Pl::kOCol, hit);
+            }
+          }
+          prev_partial = true;
+        }
+      }
+
+      const bool nan_row = live && (isnan(lsum) || isnan(m_used));
+      const float inv = nan_row ? __int_as_float(0x7fc00000) : (lsum > 0.f ? 1.f / lsum : 0.f);
+      const int warp_full_lo = WarpMax(live ? bd.lo : 0x7fffffff);
+      const int warp_full_hi = WarpMin(live ? bd.hi : -1);
+      const bool tile_in_range = static_cast<int64_t>(ti.qt) * kPipeRows < p.q_length;
+      if (ti.n == 0) have_prev = true;
+      wait_prev_pv();
+      E* const stage = reinterpret_cast<E*>(sv);
+      constexpr int kSlabElems = kPipeRows * 64;
+#pragma unroll 1
+      for (int s = 0; s < 2; ++s) {
+        float o[64];
+        Ld64(lane_base | (tbase + Pl::kOCol + s * 64), o);
+        bool need_fix = false;
+        if (row_in_range) {
+          E* const slabrow = stage + s * kSlabElems + row * 64;
+          uint4* const chunks = reinterpret_cast<uint4*>(slabrow);
+          const int swz = row & 7;
+          if (!live) {
+            const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) chunks[k ^ swz] = z;
+          } else {
+            const uint32_t max_e_bits = UmmaElemMaxFiniteBits<E>();
+            const float2 inv2 = make_float2(inv, inv);
+            uint32_t max_abits = 0u;
+            if (vec_v) {
+#pragma unroll
+              for (int half = 0; half < 2; ++half) {
+                union {
+                  uint4 u4[4];
+                  uint32_t w[16];
+                } pkk;
+                const int base_x = half * 32;
+#pragma unroll
+                for (int x = 0; x < 16; ++x) {
+                  const float2 m2 = Fmul2(make_float2(o[base_x + 2 * x], o[base_x + 2 * x + 1]), inv2);
+                  max_abits = max(max_abits, __float_as_uint(m2.x) & 0x7fffffffu);
+                  max_abits = max(max_abits, __float_as_uint(m2.y) & 0x7fffffffu);
+                  pkk.w[x] = PackOf<E>::Pack2(m2.x, m2.y);
+                }
+#pragma unroll
+                for (int k = 0; k < 4; ++k) chunks[(half * 4 + k) ^ swz] = pkk.u4[k];
+              }
+            } else {
+#pragma unroll
+              for (int x = 0; x < 64; ++x) {
+                const int ccx = s * 64 + x;
+                if (ccx >= p.value_dim) break;
+                const float val = o[x] * inv;
+                max_abits = max(max_abits, __float_as_uint(val) & 0x7fffffffu);
+                slabrow[(((x >> 3) ^ swz) << 3) | (x & 7)] = PackOf<E>::From(val);
+              }
+            }
+            need_fix = !nan_row && lsum > 0.f && isfinite(lsum) && (max_abits > max_e_bits);
+          }
+        }
+        if (__builtin_expect(__any_sync(0xffffffffu, need_fix), 0)) {
+          E* const slabrow = stage + s * kSlabElems + row * 64;
+          UmmaFixOverflowedSmemSlab<E, Pl::kKeys, true>(
+              need_fix, slabrow, row & 7, lane_base | (tbase + Pl::kOCol + s * 64), inv,
+              p, ti.b, hq, ti.kvh, i, s * 64, bd.lo, bd.hi, ti.max_lo, ti.min_hi,
+              warp_full_lo, warp_full_hi, rescale_thr);
+        }
+        FenceProxyAsyncShared();
+        NamedSync(kSmBarrierId, Pl::kSmThreads);
+        if (row == 0 && tile_in_range) {
+          const uint32_t sbase = SmemAddr(stage);
+#pragma unroll
+          for (int r = 0; r < kPipeRows; r += kTmaRows) {
+            TmaStoreAtom(&lp.maps.y, sbase + static_cast<uint32_t>((s * kPipeRows + r) * 128),
+                         s * 64, hq, ti.qt * kPipeRows + r, ti.b);
+          }
+          TmaStoreCommit();
+        }
+      }
+      if (row_in_range && p.lse != nullptr) {
+        p.lse[(int64_t(ti.b) * p.query_heads + hq) * p.q_length + i] =
+            nan_row ? __int_as_float(0x7fc00000)
+                    : ((live && lsum > 0.f) ? (0.6931471805599453f * m_used + __logf(lsum))
+                                            : -INFINITY);
+      }
+      if (row == 0 && tile_in_range) {
+        TmaStoreWaitRead();
+      }
+      NamedSync(kSmBarrierId, Pl::kSmThreads);
+      Arrive(bar(Pl::kBarOStoreDone));
+    }
+  }
+  TmemFenceBeforeSync();
+  __syncthreads();
+  ClusterSync();
+  TmemFenceAfterSync();
+  if (warp == Pl::kMmaWarp) TmemDealloc2(tbase, Pl::kAllocCols);
+  __syncthreads();
+  ClusterSync();
+}
+
+template <class E, int kLdRedMode>
+__global__ void __launch_bounds__(32 * 6, 2)
+    PipeForwardPair2Kernel(const __grid_constant__ UmmaLaunchParams lp, const float rescale_thr,
+                           const int total_tiles) {
+  static_assert(kLdRedMode >= 0 && kLdRedMode <= 2, "Invalid Pair2 load-reduction mode");
+  using Pl = Pair2Plan;
+  constexpr int kCols = 64;
+  constexpr int kOCols = 128;
+  const Params& p = lp.params;
+  const bool use_slow =
+      ((lp.maps.v_has_nf != nullptr) ? (__ldg(lp.maps.v_has_nf) != 0u) : true) ||
+      !isfinite(p.scale_log2) || fabsf(p.scale_log2) >= 65536.f;
+  if (__builtin_expect(use_slow, 0)) return;
+
+  extern __shared__ __align__(1024) unsigned char smem[];
+
+  unsigned char* const sq = smem + Pl::kQOff;
+  unsigned char* const sk = smem + Pl::kKOff;
+  unsigned char* const sv = smem + Pl::kVOff;
+  const uint32_t bar0 = SmemAddr(smem + Pl::kBarOff);
+  uint32_t* const tmem_slot = reinterpret_cast<uint32_t*>(smem + Pl::kSlotOff);
+  PersistTileInfo* const tile_ring = reinterpret_cast<PersistTileInfo*>(smem + Pl::kTileRingOff);
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const uint32_t rank = ClusterRank() & 1u;
+  auto bar = [&](int idx) -> uint32_t { return bar0 + 8u * static_cast<uint32_t>(idx); };
+  // The leader's copy of a barrier, as a shared::cluster address.
+  auto lbar = [&](int idx) -> uint32_t { return Mapa(bar(idx), 0u); };
+
+  if (warp == Pl::kMmaWarp && lane == 0) {
+    if ((SmemAddr(smem) & 1023u) != 0u) __trap();
+    for (int x = 0; x < Pl::kBarCount; ++x) {
+      int cnt = 1;
+      if (x == Pl::kBarP || x == Pl::kBarSC) {
+        cnt = 2 * Pl::kSmWarps;
+      } else if (x == Pl::kBarOStoreDone) {
+        cnt = Pl::kSmThreads;
+      } else if (x >= Pl::kBarVFull && x < Pl::kBarVFull + Pl::kVS) {
+        cnt = (rank == 0) ? 2 : 1;
+      }
+      MbarInit(bar(x), cnt);
+    }
+    MbarInitFence();
+  }
+  __syncthreads();
+  ClusterSync();
+  if (warp == Pl::kMmaWarp) {
+    TmemAlloc2(Pl::kAllocCols, tmem_slot);
+    TmemRelinquish2();
+  }
+  TmemFenceBeforeSync();
+  __syncthreads();
+  ClusterSync();
+  TmemFenceAfterSync();
+  const uint32_t tbase = *tmem_slot & 0x1FFu;
+
+  // ------------------------------------------------------------ Pure Finite-V Fast Path (ZERO cold CALLs)
+  if (warp == Pl::kProducerWarp) {
+    if (lane == 0) {
+      RingPos<Pl::kKS> k_pos;
+      RingPos<Pl::kVS> v_pos;
+      int k_step = 0;
+      int v_step = 0;
+      int tiles_run = 0;
+      unsigned int* const cnt_ptr = lp.maps.fwd_counter;
+      for (int tile_t = 0;; ++tile_t) {
+        const int slot = tile_t & 3;
+        PersistTileInfo ti;
+        if (rank == 0) {
+          PersistTileInfo ti1;
+          const int wid = static_cast<int>(atomicAdd(cnt_ptr, 1u));
+          if (wid >= total_tiles) {
+            ti = PersistTileInfo{};
+            ti.valid = 0;
+            ti1 = ti;
+          } else {
+            DecodePair2WorkBoth(lp, wid, ti, ti1);
+          }
+          tile_ring[slot] = ti;
+          const uint32_t* const w = reinterpret_cast<const uint32_t*>(&ti1);
+          const uint32_t peer_ring = Mapa(SmemAddr(&tile_ring[slot]), 1u);
+#pragma unroll
+          for (int x = 0; x < static_cast<int>(sizeof(PersistTileInfo) / 4); ++x) {
+            StCluster(peer_ring + 4u * x, w[x]);
+          }
+          Arrive(bar(Pl::kBarTile + slot));
+          ArriveClusterRelease(Mapa(bar(Pl::kBarTile + slot), 1u));
+        } else {
+          WaitC(bar(Pl::kBarTile + slot), static_cast<uint32_t>((tile_t >> 2) & 1));
+          ti = tile_ring[slot];
+        }
+        if (ti.valid == 0) break;
+        ++tiles_run;
+        const int hq = ti.hq;
+
+        if (ti.n <= 0 && tile_t > 0) {
+          WaitC(bar(Pl::kBarOStoreDone), static_cast<uint32_t>((tile_t - 1) & 1));
+        }
+        if (tile_t > 0) WaitC(bar(Pl::kBarQEmpty), static_cast<uint32_t>((tile_t - 1) & 1));
+        if (rank == 0) MbarArriveExpectTx(bar(Pl::kBarQ), 2 * Pl::kQBytes);
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+#pragma unroll
+          for (int r = 0; r < kPipeRows; r += kTmaRows) {
+            TmaLoad4D2(sq + s * Pl::kQSlabBytes + r * 128, &lp.maps.q, lbar(Pl::kBarQ), s * 64, hq,
+                       ti.qt * kPipeRows + r, ti.b);
+          }
+        }
+
+        auto load_k = [&](int j) {
+          if (k_step >= Pl::kKS) WaitC(bar(Pl::kBarKEmpty + k_pos.st), k_pos.ph ^ 1u);
+          int row0;
+          const CUtensorMap* const kmap =
+              KHalfMap(lp, static_cast<int64_t>(ti.t1 - j) * Pl::kKeys, &row0);
+          unsigned char* const dst = sk + k_pos.st * Pl::kKStageBytes;
+          if (rank == 0) {
+            MbarArriveExpectTx(bar(Pl::kBarKFull + k_pos.st), 2 * Pl::kKStageBytes);
+          }
+#pragma unroll
+          for (int s = 0; s < 2; ++s) {
+            TmaLoad4D2(dst + s * Pl::kKSlabBytes, kmap, lbar(Pl::kBarKFull + k_pos.st), s * 64,
+                       ti.kvh, row0 + Pl::kKHalfRows * static_cast<int>(rank), ti.b);
+          }
+          k_pos.Next();
+          ++k_step;
+        };
+        auto load_v = [&](int j) {
+          if (v_step >= Pl::kVS) WaitC(bar(Pl::kBarVEmpty + v_pos.st), v_pos.ph ^ 1u);
+          const CUtensorMap* kmap;
+          const CUtensorMap* vmap;
+          int row0;
+          ResolveKeyMap(lp, static_cast<int64_t>(ti.t1 - j) * Pl::kKeys, &kmap, &vmap, &row0);
+          unsigned char* const dst = sv + v_pos.st * Pl::kVStageBytes;
+          if (rank == 0) {
+            MbarArriveExpectTx(bar(Pl::kBarVFull + v_pos.st), 2 * Pl::kVStageBytes);
+          } else if (tile_t > 0 && j == 0) {
+            ArriveClusterRelease(lbar(Pl::kBarVFull + v_pos.st));
+          } else {
+            ArriveCluster(lbar(Pl::kBarVFull + v_pos.st));
+          }
+          TmaLoad4D2(dst, vmap, lbar(Pl::kBarVFull + v_pos.st), 64 * static_cast<int>(rank), ti.kvh,
+                     row0, ti.b);
+          v_pos.Next();
+          ++v_step;
+        };
+
+        int jk = 0;
+        for (; jk < ti.n && jk < Pl::kKS - 1; ++jk) load_k(jk);
+        if (ti.n > 0 && tile_t > 0) {
+          WaitC(bar(Pl::kBarOStoreDone), static_cast<uint32_t>((tile_t - 1) & 1));
+        }
+        for (int j = 0; j < ti.n; ++j) {
+          if (jk < ti.n) {
+            load_k(jk);
+            ++jk;
+          }
+          load_v(j);
+        }
+      }
+      if (tiles_run > 0) {
+        WaitC(bar(Pl::kBarQEmpty), static_cast<uint32_t>((tiles_run - 1) & 1));
+      }
+      const int k_rem = k_step < Pl::kKS ? k_step : Pl::kKS;
+      for (int rem = 0; rem < k_rem; ++rem) {
+        const int s_idx = k_step - k_rem + rem;
+        WaitC(bar(Pl::kBarKEmpty + (s_idx % Pl::kKS)),
+              static_cast<uint32_t>((s_idx / Pl::kKS) & 1));
+      }
+      const int v_rem = v_step < Pl::kVS ? v_step : Pl::kVS;
+      for (int rem = 0; rem < v_rem; ++rem) {
+        const int s_idx = v_step - v_rem + rem;
+        WaitC(bar(Pl::kBarVEmpty + (s_idx % Pl::kVS)),
+              static_cast<uint32_t>((s_idx / Pl::kVS) & 1));
+      }
+    }
+    __syncwarp();
+  } else if (warp == Pl::kMmaWarp) {
     if (rank == 0) {
       const int fmt = ElemTraits<E>::kFormat;
       const uint32_t s_idesc = MakeInstrDesc(fmt, 2 * kPipeRows, Pl::kKeys, 0, 0);
@@ -678,8 +1532,6 @@ __global__ void __launch_bounds__(32 * 6, 2)
           __syncwarp();
           continue;
         }
-        // Q dims 0..63 into both CTAs' TMEM (the previous tile's last S has completed: its P
-        // arrived before this warp issued that tile's last PV).
         TmemFenceAfterSync();
         __syncwarp();
         if (ElectOne()) {
@@ -698,7 +1550,6 @@ __global__ void __launch_bounds__(32 * 6, 2)
       }
     }
   } else {
-    // ------------------------------------------------------------ softmax warps (0..3)
     const int g = warp;
     const int row = 32 * g + lane;
     const uint32_t lane_base = static_cast<uint32_t>(32 * g) << 16;
@@ -708,7 +1559,6 @@ __global__ void __launch_bounds__(32 * 6, 2)
     const uint32_t scol = tbase + Pl::kSCol;
     const uint32_t lead_sc = lbar(Pl::kBarSC);
     const uint32_t lead_p = lbar(Pl::kBarP);
-    // One arrive per warp on the leader's barrier, after every lane's TMEM accesses.
     auto warp_arrive = [&](uint32_t cluster_bar) {
       TmemFenceBeforeSync();
       __syncwarp();
@@ -733,7 +1583,6 @@ __global__ void __launch_bounds__(32 * 6, 2)
 
       float m_used = -INFINITY;
       float lsum = 0.f;
-      // PV(j - 1) complete (P may be overwritten; O may be rescaled).
       auto wait_prev_pv = [&]() {
         if (have_prev) {
           WaitC(bar(Pl::kBarPv), pv_ph);
@@ -770,8 +1619,6 @@ __global__ void __launch_bounds__(32 * 6, 2)
         }
 
         float s[kCols];
-
-        // R0 preserves the unconditional score load and arrival from HEAD.
         if constexpr (kLdRedMode == 0) {
           Ld64(lane_base | scol, s);
           warp_arrive(lead_sc);
@@ -807,12 +1654,10 @@ __global__ void __launch_bounds__(32 * 6, 2)
             tmax = fmaxf(raw_max0, raw_max1) * sl2;
           }
         } else {
-          // All modes use the original load and scale-before-select arithmetic.
           if constexpr (kLdRedMode != 0) {
             Ld64(lane_base | scol, s);
             warp_arrive(lead_sc);
           }
-
           uint32_t vis[2];
 #pragma unroll
           for (int w = 0; w < 2; ++w) {
@@ -876,20 +1721,30 @@ __global__ void __launch_bounds__(32 * 6, 2)
         if (any_need) {
           const float a = need ? alpha : 1.f;
           const bool clear = need && alpha == 0.f;
+          const bool any_clear = __any_sync(0xffffffffu, clear);
+          const float2 a2 = make_float2(a, a);
 #pragma unroll 1
           for (int c = 0; c < kOCols; c += 64) {
             float o[64];
             Ld64(lane_base | (tbase + Pl::kOCol + c), o);
             uint32_t w0[32], w1[32];
-            const float2 a2 = make_float2(a, a);
 #pragma unroll
             for (int x = 0; x < 16; ++x) {
               const float2 p0 = Fmul2(make_float2(o[2 * x], o[2 * x + 1]), a2);
               const float2 p1 = Fmul2(make_float2(o[32 + 2 * x], o[32 + 2 * x + 1]), a2);
-              w0[2 * x] = __float_as_uint(clear ? 0.f : p0.x);
-              w0[2 * x + 1] = __float_as_uint(clear ? 0.f : p0.y);
-              w1[2 * x] = __float_as_uint(clear ? 0.f : p1.x);
-              w1[2 * x + 1] = __float_as_uint(clear ? 0.f : p1.y);
+              w0[2 * x] = __float_as_uint(p0.x);
+              w0[2 * x + 1] = __float_as_uint(p0.y);
+              w1[2 * x] = __float_as_uint(p1.x);
+              w1[2 * x + 1] = __float_as_uint(p1.y);
+            }
+            if (__builtin_expect(any_clear, 0)) {
+              if (clear) {
+#pragma unroll
+                for (int x = 0; x < 32; ++x) {
+                  if (w0[x] == 0x80000000u) w0[x] = 0u;
+                  if (w1[x] == 0x80000000u) w1[x] = 0u;
+                }
+              }
             }
             TmemStore32(lane_base | (tbase + Pl::kOCol + c), w0);
             TmemStore32(lane_base | (tbase + Pl::kOCol + c + 32), w1);
@@ -900,10 +1755,11 @@ __global__ void __launch_bounds__(32 * 6, 2)
         have_prev = true;
       }
 
-      // ------------------------------------------------------------ epilogue (stages into sv)
-      const float inv = lsum > 0.f ? 1.f / lsum : 0.f;
+      // ------------------------------------------------------------ epilogue (stages into sv; pure 26245e7 fast path)
+      const bool nan_row = live && (isnan(lsum) || isnan(m_used));
+      const float inv = nan_row ? __int_as_float(0x7fc00000) : (lsum > 0.f ? 1.f / lsum : 0.f);
       const bool tile_in_range = static_cast<int64_t>(ti.qt) * kPipeRows < p.q_length;
-      have_prev = true;
+      if (ti.n == 0) have_prev = true;
       wait_prev_pv();
       E* const stage = reinterpret_cast<E*>(sv);
       constexpr int kSlabElems = kPipeRows * 64;
@@ -911,6 +1767,7 @@ __global__ void __launch_bounds__(32 * 6, 2)
       for (int s = 0; s < 2; ++s) {
         float o[64];
         Ld64(lane_base | (tbase + Pl::kOCol + s * 64), o);
+        bool need_fix = false;
         if (row_in_range) {
           E* const slabrow = stage + s * kSlabElems + row * 64;
           uint4* const chunks = reinterpret_cast<uint4*>(slabrow);
@@ -919,31 +1776,44 @@ __global__ void __launch_bounds__(32 * 6, 2)
             const uint4 z = make_uint4(0u, 0u, 0u, 0u);
 #pragma unroll
             for (int k = 0; k < 8; ++k) chunks[k ^ swz] = z;
-          } else if (vec_v) {
-            const float2 inv2 = make_float2(inv, inv);
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-              union {
-                uint4 u4[4];
-                uint32_t w[16];
-              } pkk;
-              const int base_x = half * 32;
-#pragma unroll
-              for (int x = 0; x < 16; ++x) {
-                const float2 m2 =
-                    Fmul2(make_float2(o[base_x + 2 * x], o[base_x + 2 * x + 1]), inv2);
-                pkk.w[x] = PackOf<E>::Pack2(m2.x, m2.y);
-              }
-#pragma unroll
-              for (int k = 0; k < 4; ++k) chunks[(half * 4 + k) ^ swz] = pkk.u4[k];
-            }
           } else {
+            const uint32_t max_e_bits = UmmaElemMaxFiniteBits<E>();
+            const float2 inv2 = make_float2(inv, inv);
+            uint32_t max_abits = 0u;
+            if (vec_v) {
 #pragma unroll
-            for (int x = 0; x < 64; ++x) {
-              const int ccx = s * 64 + x;
-              if (ccx >= p.value_dim) break;
-              slabrow[(((x >> 3) ^ swz) << 3) | (x & 7)] = PackOf<E>::From(o[x] * inv);
+              for (int half = 0; half < 2; ++half) {
+                union {
+                  uint4 u4[4];
+                  uint32_t w[16];
+                } pkk;
+                const int base_x = half * 32;
+#pragma unroll
+                for (int x = 0; x < 16; ++x) {
+                  const float2 m2 = Fmul2(make_float2(o[base_x + 2 * x], o[base_x + 2 * x + 1]), inv2);
+                  max_abits = max(max_abits, __float_as_uint(m2.x) & 0x7fffffffu);
+                  max_abits = max(max_abits, __float_as_uint(m2.y) & 0x7fffffffu);
+                  pkk.w[x] = PackOf<E>::Pack2(m2.x, m2.y);
+                }
+#pragma unroll
+                for (int k = 0; k < 4; ++k) chunks[(half * 4 + k) ^ swz] = pkk.u4[k];
+              }
+            } else {
+#pragma unroll
+              for (int x = 0; x < 64; ++x) {
+                const int ccx = s * 64 + x;
+                if (ccx >= p.value_dim) break;
+                const float val = o[x] * inv;
+                max_abits = max(max_abits, __float_as_uint(val) & 0x7fffffffu);
+                slabrow[(((x >> 3) ^ swz) << 3) | (x & 7)] = PackOf<E>::From(val);
+              }
             }
+            need_fix = !nan_row && lsum > 0.f && isfinite(lsum) && (max_abits > max_e_bits);
+          }
+        }
+        if (__builtin_expect(__any_sync(0xffffffffu, need_fix), 0)) {
+          if (lane == 0 && lp.maps.fwd_overflow_flag != nullptr) {
+            atomicOr(lp.maps.fwd_overflow_flag, 1u);
           }
         }
         FenceProxyAsyncShared();
@@ -960,32 +1830,26 @@ __global__ void __launch_bounds__(32 * 6, 2)
       }
       if (row_in_range && p.lse != nullptr) {
         p.lse[(int64_t(ti.b) * p.query_heads + hq) * p.q_length + i] =
-            (live && lsum > 0.f) ? (0.6931471805599453f * m_used + __logf(lsum)) : -INFINITY;
+            nan_row ? __int_as_float(0x7fc00000)
+                    : ((live && lsum > 0.f) ? (0.6931471805599453f * m_used + __logf(lsum))
+                                            : -INFINITY);
       }
-      if (row == 0) {
-        if (tile_in_range) TmaStoreWaitRead();
-        Arrive(bar(Pl::kBarOStoreDone));
+      if (row == 0 && tile_in_range) {
+        TmaStoreWaitRead();
       }
+      NamedSync(kSmBarrierId, Pl::kSmThreads);
+      Arrive(bar(Pl::kBarOStoreDone));
     }
   }
 
   // ------------------------------------------------------------------ exit
   TmemFenceBeforeSync();
-  // Every CTA waited for the last Pv commit; the leader issued the last KEmpty / VEmpty /
-  // QEmpty multicast commits before it. This relies on a thread's tcgen05.commit arrivals
-  // landing in issue order (CUTLASS covers the same with producer_tail); after this cluster
-  // barrier no MMA, commit or remote arrive of the pair targets either CTA.
+  __syncthreads();
   ClusterSync();
   TmemFenceAfterSync();
   if (warp == Pl::kMmaWarp) TmemDealloc2(tbase, Pl::kAllocCols);
+  __syncthreads();
   ClusterSync();
-  if (lp.maps.fwd_counter == nullptr && tid == 0) {
-    __threadfence();
-    if (atomicAdd(&g_pair2_done_ctas, 1u) == gridDim.x - 1u) {
-      atomicExch(&g_pair2_work_counter, 0u);
-      atomicExch(&g_pair2_done_ctas, 0u);
-    }
-  }
 }
 
 // Read once on the first eligible Pair2 launch. Both element types share
@@ -1010,6 +1874,7 @@ int LaunchPair2PersistentMode(const UmmaLaunchParams& lp, cudaStream_t stream) {
   using Pl = pair2::Pair2Plan;
   const Params& hp = lp.params;
   const auto kernel = &pair2::PipeForwardPair2Kernel<E, kLdRedMode>;
+  const auto slow_kernel = &pair2::PipeForwardPair2SlowKernel<E, kLdRedMode>;
   const int smem_bytes = Pl::kSmemBytes;
 
   int device = 0;
@@ -1025,6 +1890,9 @@ int LaunchPair2PersistentMode(const UmmaLaunchParams& lp, cudaStream_t stream) {
 
   if (max_clusters == 0) {
     if (cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
+                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             smem_bytes) != cudaSuccess ||
+        cudaFuncSetAttribute(reinterpret_cast<const void*>(slow_kernel),
                              cudaFuncAttributeMaxDynamicSharedMemorySize,
                              smem_bytes) != cudaSuccess) {
       (void)cudaGetLastError();
@@ -1086,11 +1954,62 @@ int LaunchPair2PersistentMode(const UmmaLaunchParams& lp, cudaStream_t stream) {
   cfg.attrs = attr;
   cfg.numAttrs = 1;
 
+  struct ScopedFwdCounter {
+    unsigned int* ptr = nullptr;
+    cudaStream_t stream = nullptr;
+    bool owned = false;
+    ~ScopedFwdCounter() {
+      if (owned && ptr != nullptr) (void)cudaFreeAsync(ptr, stream);
+    }
+  };
+  ScopedFwdCounter owned_counter;
+  UmmaLaunchParams lp_use = lp;
+  if (lp_use.maps.fwd_counter == nullptr || lp_use.maps.v_has_nf == nullptr ||
+      lp_use.maps.fwd_slow_counter == nullptr || lp_use.maps.fwd_overflow_flag == nullptr) {
+    if (cudaMallocAsync(reinterpret_cast<void**>(&owned_counter.ptr), 4 * sizeof(unsigned int),
+                        stream) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return 2;
+    }
+    owned_counter.stream = stream;
+    owned_counter.owned = true;
+    if (cudaMemsetAsync(owned_counter.ptr, 0, 4 * sizeof(unsigned int), stream) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return 2;
+    }
+    if (lp_use.maps.fwd_counter == nullptr) lp_use.maps.fwd_counter = owned_counter.ptr;
+    if (lp_use.maps.v_has_nf == nullptr) lp_use.maps.v_has_nf = owned_counter.ptr + 1;
+    if (lp_use.maps.fwd_slow_counter == nullptr) lp_use.maps.fwd_slow_counter = owned_counter.ptr + 2;
+    if (lp_use.maps.fwd_overflow_flag == nullptr) lp_use.maps.fwd_overflow_flag = owned_counter.ptr + 3;
+  }
+
   (void)cudaGetLastError();
-  const cudaError_t err = cudaLaunchKernelEx(&cfg, kernel, lp, kRescaleThreshold, total_tiles);
+  {
+    const int64_t total_v_elems =
+        hp.batch * (hp.k_length + hp.prev_length) * hp.kv_heads * hp.value_dim;
+    const int64_t need_blocks = (total_v_elems + 8191) / 8192;
+    const int scan_blocks = static_cast<int>(
+        need_blocks < 1 ? 1 : (need_blocks > static_cast<int64_t>(4 * max_clusters)
+                                   ? static_cast<int64_t>(4 * max_clusters)
+                                   : need_blocks));
+    pair2::ScanVHasNonFiniteKernel<E><<<static_cast<unsigned>(scan_blocks), 256, 0, stream>>>(
+        hp, lp_use.maps.v_has_nf);
+    const cudaError_t scan_err = cudaGetLastError();
+    if (scan_err != cudaSuccess) {
+      PostAttemptErrorSlot() = scan_err;
+      ThrowPostAttemptError("the pair (128,128) V pre-scan (ScanVHasNonFiniteKernel)");
+    }
+  }
+  const cudaError_t err = cudaLaunchKernelEx(&cfg, kernel, lp_use, kRescaleThreshold, total_tiles);
   if (err != cudaSuccess) {
     PostAttemptErrorSlot() = err;
     ThrowPostAttemptError("the pair (128,128) body (PipeForwardPair2Kernel)");
+  }
+  const cudaError_t err_slow =
+      cudaLaunchKernelEx(&cfg, slow_kernel, lp_use, kRescaleThreshold, total_tiles);
+  if (err_slow != cudaSuccess) {
+    PostAttemptErrorSlot() = err_slow;
+    ThrowPostAttemptError("the pair (128,128) slow body (PipeForwardPair2SlowKernel)");
   }
   PipeLaunchCount().fetch_add(1, std::memory_order_relaxed);
   Pair2LaunchCount().fetch_add(1, std::memory_order_relaxed);

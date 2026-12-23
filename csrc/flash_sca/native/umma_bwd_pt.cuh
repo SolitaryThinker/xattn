@@ -143,7 +143,7 @@ __host__ __device__ __forceinline__ float Probability(float s, const ColumnMeta&
   // select returns the literal 0.f and exp2f's result - whatever it is, a NaN or an
   // infinity from a non-finite argument included - is discarded, never returned.
   const float v = exp2f(fmaf(s, scale_log2, -c.lse2));
-  return (visible && isfinite(c.lse2)) ? v : 0.f;
+  return (visible && !isinf(c.lse2)) ? v : 0.f;
 }
 
 // dS^T for one pair, from the P^T of the same pair.
@@ -276,14 +276,21 @@ __device__ __forceinline__ float2 SubX2(float2 a, float2 b) {
   asm("sub.rn.f32x2 %0, %1, %2;" : "=l"(pr) : "l"(pa), "l"(pb));
   return *reinterpret_cast<float2*>(&pr);
 }
+__device__ __forceinline__ float2 AddX2(float2 a, float2 b) {
+  unsigned long long pa = *reinterpret_cast<unsigned long long*>(&a);
+  unsigned long long pb = *reinterpret_cast<unsigned long long*>(&b);
+  unsigned long long pr;
+  asm("add.rn.f32x2 %0, %1, %2;" : "=l"(pr) : "l"(pa), "l"(pb));
+  return *reinterpret_cast<float2*>(&pr);
+}
 
 // p = visible && isfinite(lse2) ? exp2(fma(s, scale, -lse2)) : 0, two columns at once.
 __device__ __forceinline__ float2 ProbabilityX2(float2 s, float2 lse2, float scale_log2, bool ok0,
                                                 bool ok1) {
   const float2 e = FmaX2(s, make_float2(scale_log2, scale_log2), make_float2(-lse2.x, -lse2.y));
   float2 p = make_float2(FastExp2(e.x), FastExp2(e.y));
-  if (!ok0 || !isfinite(lse2.x)) p.x = 0.f;
-  if (!ok1 || !isfinite(lse2.y)) p.y = 0.f;
+  if (!ok0 || isinf(lse2.x)) p.x = 0.f;
+  if (!ok1 || isinf(lse2.y)) p.y = 0.f;
   return p;
 }
 
@@ -368,7 +375,7 @@ __host__ __device__ __forceinline__ bool VisibleSoA(int32_t lo, int32_t hi, int6
 __host__ __device__ __forceinline__ float ProbabilitySoA(float s, float lse2v, float scale_log2,
                                                          bool visible) {
   const float v = FastExp2(fmaf(s, scale_log2, -lse2v));
-  return (visible && isfinite(lse2v)) ? v : 0.f;
+  return (visible && !isinf(lse2v)) ? v : 0.f;
 }
 
 // dS^T only (the dK leaf never consumes P^T, so the packed-P write is dropped):
@@ -647,8 +654,8 @@ __device__ __forceinline__ ColumnMeta ColumnOf(const Params& p, int64_t b, int64
   c.hi = bd.hi;
   const int64_t stat = (b * p.query_heads + hq) * p.q_length + i;
   const float lse = p.lse_in != nullptr ? p.lse_in[stat] : -INFINITY;
-  // any non-finite LSE -> +INFINITY, so Probability() returns exactly 0 (rule 2)
-  c.lse2 = isfinite(lse) ? lse * kLog2e : INFINITY;
+  // +/-Inf LSE marks an empty row (+INFINITY -> P == 0); preserve NaN LSE so admitted score NaNs propagate.
+  c.lse2 = isnan(lse) ? lse : (isfinite(lse) ? lse * kLog2e : INFINITY);
   c.delta = p.delta != nullptr ? p.delta[stat] : 0.f;
   c.segment = segments ? p.q_segment[b * p.q_length + i] : 0;
   return c;

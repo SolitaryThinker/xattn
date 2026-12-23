@@ -685,15 +685,38 @@ void LaunchSoftDeltaBackwardPhases(const Params& gp, const umma::UmmaLaunchParam
   comp.row_lo = sp.row_lo;
   comp.row_hi = sp.row_hi;
   // The key leaf writes only dK/dV, each dQ leaf only its own dQ, none atomically: the three run
-  // on two streams and join before anything the caller enqueues next.
+  // on two streams and join before anything the caller enqueues next. Use an RAII guard so the
+  // fork stream always joins back to `stream` and events never leak even if a launch throws.
   const c10::cuda::CUDAStream fork =
       c10::cuda::getStreamFromPool(/*isHighPriority=*/false, c10::cuda::current_device());
-  cudaEvent_t ready = nullptr;
-  cudaEvent_t done = nullptr;
-  C10_CUDA_CHECK(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
-  C10_CUDA_CHECK(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
-  C10_CUDA_CHECK(cudaEventRecord(ready, stream));
-  C10_CUDA_CHECK(cudaStreamWaitEvent(fork.stream(), ready, 0));
+  struct SoftDeltaForkGuard {
+    cudaStream_t main_stream = nullptr;
+    cudaStream_t fork_stream = nullptr;
+    cudaEvent_t ready = nullptr;
+    cudaEvent_t done = nullptr;
+    bool fork_active = false;
+    bool joined = false;
+    void Join() {
+      if (fork_active && !joined && done != nullptr) {
+        C10_CUDA_CHECK(cudaEventRecord(done, fork_stream));
+        C10_CUDA_CHECK(cudaStreamWaitEvent(main_stream, done, 0));
+        joined = true;
+      }
+    }
+    ~SoftDeltaForkGuard() {
+      if (fork_active && !joined && done != nullptr) {
+        (void)cudaEventRecord(done, fork_stream);
+        (void)cudaStreamWaitEvent(main_stream, done, 0);
+      }
+      if (ready != nullptr) (void)cudaEventDestroy(ready);
+      if (done != nullptr) (void)cudaEventDestroy(done);
+    }
+  };
+  SoftDeltaForkGuard guard{stream, fork.stream()};
+  C10_CUDA_CHECK(cudaEventCreateWithFlags(&guard.ready, cudaEventDisableTiming));
+  C10_CUDA_CHECK(cudaEventCreateWithFlags(&guard.done, cudaEventDisableTiming));
+  C10_CUDA_CHECK(cudaEventRecord(guard.ready, stream));
+  C10_CUDA_CHECK(cudaStreamWaitEvent(fork.stream(), guard.ready, 0));
   if (!ProductHasNoWork(umma::BackwardProduct::kDkdv, gp)) {
     TORCH_CHECK(umma::LaunchUmmaBackwardKvPipeCompanion(gcall, comp, stream),
                 "native SoftDelta backward: companion key leaf refused after commitment");
@@ -703,12 +726,10 @@ void LaunchSoftDeltaBackwardPhases(const Params& gp, const umma::UmmaLaunchParam
     RecordPhase(Phase::kDk, Body::kNone, Body::kNone, State::kSkipped);
     RecordPhase(Phase::kDv, Body::kNone, Body::kNone, State::kSkipped);
   }
+  guard.fork_active = true;
   LaunchLeaf(umma::BackwardProduct::kDq, gcall, fork.stream());
   LaunchLeaf(umma::BackwardProduct::kDq, scall, fork.stream());
-  C10_CUDA_CHECK(cudaEventRecord(done, fork.stream()));
-  C10_CUDA_CHECK(cudaStreamWaitEvent(stream, done, 0));
-  C10_CUDA_CHECK(cudaEventDestroy(ready));
-  C10_CUDA_CHECK(cudaEventDestroy(done));
+  guard.Join();
 }
 
 }  // namespace xattn::ops::flash_sca_native

@@ -60,8 +60,11 @@ struct FusedCohortScratch {
   int32_t* live_epoch_base = nullptr; // [batch, nqt] cumulative live batches before b
   int32_t* present_masks = nullptr;   // [batch, nqt] present-stripe bitmask
   int stripes = SCA_H6_STRIPES;       // runtime stripe count; persistent uses fixed macro
-  float* h36_scales = nullptr; // [B, nqt, Hq, 2]: (inv_scale, fwd_scale incl p.scale)
-  unsigned* h36_partials = nullptr; // [B, Hkv, SCA_H39_KV_PARTS, 2] integer max-abs (V, K) partials
+  int8_t* h36_shifts = nullptr;       // [B, nqt, Hq, 128] per-row power-of-2 shift in [-120, 120]
+  unsigned* h36_partials = nullptr;   // [B, Hkv, nkt, 2] per-kt (max_abs_bf16 << 16) | nf_bit (V, K)
+  uint8_t* h36_do_nf = nullptr;       // [B, nqt, Hq] nonzero iff dO tile has non-finite values
+  uint32_t* h36_row_kv = nullptr;     // [B, Hkv, total_length] per-row (max_abs_v << 16) | max_abs_k
+  unsigned* h36_any_special = nullptr; // single zeroed word: nonzero iff any Q/K/V/dO/LSE is special
 
 };
 
@@ -83,6 +86,8 @@ inline bool ValidFusedStripes(const FusedCohortScratch& s) {
 
 cudaError_t LaunchH36ScanKv(const UmmaLaunchParams& p, const FusedCohortScratch& s,
                             cudaStream_t stream);
+cudaError_t LaunchH36ScanQ(const UmmaLaunchParams& p, const FusedCohortScratch& s,
+                           cudaStream_t stream);
 cudaError_t LaunchH36TileScales(const UmmaLaunchParams& p, const FusedCohortScratch& s,
                                 cudaStream_t stream);
 cudaError_t LaunchH36Scales(const UmmaLaunchParams& p, const FusedCohortScratch& s,

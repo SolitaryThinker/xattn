@@ -1066,7 +1066,12 @@ __global__ void BuildFwdLjfKernel(const int32_t* __restrict__ tile128_bounds,
                                   int nqt, int64_t q_length, int64_t total_length) {
   extern __shared__ uint32_t sm[];
   const int tid = threadIdx.x;
-  if (tid == 0 && fwd_counter != nullptr) *fwd_counter = 0u;
+  if (tid == 0 && fwd_counter != nullptr) {
+    fwd_counter[0] = 0u;
+    fwd_counter[1] = 0u;
+    fwd_counter[2] = 0u;
+    fwd_counter[3] = 0u;
+  }
   const int64_t shift = total_length - q_length;
   for (int i = tid; i < P; i += blockDim.x) {
     if (i < total_q) {
@@ -1099,7 +1104,12 @@ __global__ void BuildFwdLjfFast512Kernel(const int32_t* __restrict__ tile128_bou
   __shared__ uint32_t sm_cnt[256];
   __shared__ uint32_t sm_wsum[8];
   const int tid = threadIdx.x;
-  if (tid == 0 && fwd_counter != nullptr) *fwd_counter = 0u;
+  if (tid == 0 && fwd_counter != nullptr) {
+    fwd_counter[0] = 0u;
+    fwd_counter[1] = 0u;
+    fwd_counter[2] = 0u;
+    fwd_counter[3] = 0u;
+  }
   const int64_t shift = total_length - q_length;
   uint32_t steps = 0u;
   if (tid < total_q) {
@@ -1271,7 +1281,12 @@ __global__ void Tile128BoundsAndFwdLjfKernel(const Params p, int32_t* __restrict
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const int num_warps = blockDim.x >> 5;
-  if (tid == 0 && fwd_counter != nullptr) *fwd_counter = 0u;
+  if (tid == 0 && fwd_counter != nullptr) {
+    fwd_counter[0] = 0u;
+    fwd_counter[1] = 0u;
+    fwd_counter[2] = 0u;
+    fwd_counter[3] = 0u;
+  }
   const int64_t shift = p.total_length - p.q_length;
 
   for (int i = warp; i < total_q; i += num_warps) {
