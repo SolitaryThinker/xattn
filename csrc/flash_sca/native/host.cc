@@ -1912,8 +1912,16 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
 #if SCA_H36_FP16_DQ
         auto h36_meta = EmptyCuda({h36_bytes}, at::kByte, q.device());
 #endif
-        auto fused_meta = EmptyCuda({pair_ints + range_ints + slots * (turn_ints + 1)},
-                                    at::kInt, q.device());
+        const int64_t meta_ints = pair_ints + range_ints + slots * (turn_ints + 1);
+        // Append after every slot so the masks and turn addresses are unchanged.
+        // Never drop a slot, stripe, or fused dispatch to fit this optional table.
+        int64_t round_ints = 0;
+#if SCA_K2_ROUND_META
+        const int64_t limit = slots > 1 ? cohort_cap : hard_cap;
+        if (p.batch * nkt_f <= (limit - fused_bytes - existing_bytes) / 4)
+          round_ints = p.batch * nkt_f;  // One int32 count per (batch, KT), shared across all KV heads.
+#endif
+        auto fused_meta = EmptyCuda({meta_ints + round_ints}, at::kInt, q.device());
         int32_t* fm = fused_meta.data_ptr<int32_t>();
         umma::FusedCohortScratch fs{
             dq_aligned,
@@ -1924,6 +1932,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
             static_cast<int>(nkt_f),
             fm + pair_ints};
         fs.stripes = selected_stripes;
+#if SCA_K2_ROUND_META
+        if (round_ints) fs.live_epoch_base = fm + meta_ints;  // nonpersistent round_counts()
+#endif
 #if SCA_H36_FP16_DQ
         uint8_t* const h36_base = h36_meta.data_ptr<uint8_t>();
         fs.h36_row_kv = reinterpret_cast<uint32_t*>(h36_base);
@@ -1956,12 +1967,39 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
         C10_CUDA_CHECK(cudaMemsetAsync(fs.h36_any_special, 0, sizeof(unsigned), stream));
 #endif
         if (need_delta) {
+#if SCA_H36_FP16_DQ && SCA_H36_FUSE_DELTA && SCA_H36_STREAM_DO
+          // Fuse only when whole 16-head streams can share dO reads, and
+          // BackwardDeltaOnlyImpl would use the same 16-lane reduction.
+          // Mixed-live tiles still need the masked path inside TileScales;
+          // never inspect the device mask here.
+          const bool fuse_delta = [&]() -> bool {
+            const auto& bp = umma.launch.params;
+            if (bp.saved_fp32 ||
+                bp.element != xattn::ops::flash_sca_native::Element::kBFloat16)
+              return false;
+            if (!bp.dy || !bp.saved || !bp.delta) return false;
+            if (bp.delta_source != xattn::ops::flash_sca_native::DeltaSource::kCompute)
+              return false;
+            if (bp.value_dim != 128) return false;
+            if ((bp.q_length * bp.query_heads) >= (int64_t(1) << 31)) return false;
+            const uintptr_t dy_a = reinterpret_cast<uintptr_t>(bp.dy);
+            const uintptr_t o_a = reinterpret_cast<uintptr_t>(bp.saved);
+            if ((dy_a & 15u) != 0u || (o_a & 15u) != 0u) return false;
+            if ((bp.q_length % 32) == 0 && (bp.query_heads % 32) == 0 &&
+                (dy_a & 31u) == 0u && (o_a & 31u) == 0u)
+              return false;  // fast_256 kernel has a different reduction order
+            return umma::H36WholeDoChunks(bp.kv_heads, bp.group);
+          }();
+#else
+          constexpr bool fuse_delta = false;
+#endif
           // Overlap RowBounds (if bos_mask or analytic) + FusedCohortMetadata + H36ScanKv on
-          // high-priority meta_stream with DeltaVectorKernel + H36ScanQ on stream, then run H36TileScales.
+          // high-priority meta_stream with independent DeltaVectorKernel (when needed) + H36ScanQ
+          // on stream, then run H36TileScales.
           C10_CUDA_CHECK(cudaEventRecord(overlap.start, stream));
           C10_CUDA_CHECK(cudaStreamWaitEvent(overlap.meta_stream, overlap.start, 0));
           stream_guard.meta_forked = true;
-          LaunchDeltaOnly(umma.launch.params, stream);
+          if (!fuse_delta) LaunchDeltaOnly(umma.launch.params, stream);
 #if SCA_H36_FP16_DQ
           C10_CUDA_CHECK(umma::LaunchH36ScanQ(umma.launch, fs, stream));
 #endif
@@ -1979,7 +2017,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
 #endif
           stream_guard.JoinMeta();
 #if SCA_H36_FP16_DQ
-          C10_CUDA_CHECK(umma::LaunchH36TileScales(umma.launch, fs, stream));
+          C10_CUDA_CHECK(umma::LaunchH36TileScales(umma.launch, fs, stream, fuse_delta));
 #endif
           RecordPhase(Phase::kDelta, Body::kScalar, Body::kScalar, State::kRan);
         } else {
@@ -1993,13 +2031,19 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> B
                                         strict, stream);
           }
 #if SCA_H36_FP16_DQ
-          // Overlap metadata (BuildPairs+BuildKtRanges) + H36ScanQ on meta_stream with H36Scales on stream.
+          // Prioritize the long-lived Scale CTAs; let short Q CTAs fill the tail.
+          // Both chains follow the flag reset and must join before any core.
+#ifndef SCA_H36_PRIORITY_SCALES
+#define SCA_H36_PRIORITY_SCALES 1
+#endif
+          const cudaStream_t scales_stream = SCA_H36_PRIORITY_SCALES ? overlap.meta_stream : stream;
+          const cudaStream_t pairs_stream = SCA_H36_PRIORITY_SCALES ? stream : overlap.meta_stream;
           C10_CUDA_CHECK(cudaEventRecord(overlap.start, stream));
           C10_CUDA_CHECK(cudaStreamWaitEvent(overlap.meta_stream, overlap.start, 0));
           stream_guard.meta_forked = true;
-          C10_CUDA_CHECK(umma::LaunchH36Scales(umma.launch, fs, stream));
-          C10_CUDA_CHECK(umma::LaunchFusedCohortMetadata(umma.launch, fs, overlap.meta_stream));
-          C10_CUDA_CHECK(umma::LaunchH36ScanQ(umma.launch, fs, overlap.meta_stream));
+          C10_CUDA_CHECK(umma::LaunchH36Scales(umma.launch, fs, scales_stream));
+          C10_CUDA_CHECK(umma::LaunchFusedCohortMetadata(umma.launch, fs, pairs_stream));
+          C10_CUDA_CHECK(umma::LaunchH36ScanQ(umma.launch, fs, pairs_stream));
           stream_guard.JoinMeta();
 #else
           C10_CUDA_CHECK(umma::LaunchFusedCohortMetadata(umma.launch, fs, stream));

@@ -23,6 +23,11 @@ bool CanLaunchFusedCohort(const UmmaLaunchParams& lp, bool allow_analytic) {
   return false;
 #endif
   // Pure predicate: no CUDA API calls, allocation, or kernel launches.
+#if SCA_K2_COUNT_MMA || SCA_K2_ROUND_META
+  // Bound every round index and r+1, including the table-free path.
+  if (p.group < 1 || p.q_length < 1 || p.q_length > INT_MAX ||
+      (p.q_length + 127) / 128 > INT_MAX / p.group) return false;
+#endif
   const int64_t nqt = (p.q_length + 127) / 128;
   const int64_t nkt = (p.total_length + 127) / 128;
   const int64_t persist_slots = SCA_H14_PERSIST ? SCA_H14_SLOTS : 1;

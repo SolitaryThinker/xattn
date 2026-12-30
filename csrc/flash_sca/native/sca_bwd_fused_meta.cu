@@ -82,6 +82,51 @@ __device__ __forceinline__ int H36ComputeShift(unsigned mv, unsigned mk, unsigne
   return shift;
 }
 
+// Fused missing-Delta (flags & 1 == 0) arithmetic. DeltaVectorKernel<E,16,true>
+// (the seed kernel dispatched for aligned bf16 Dv=128 when fast_256 does not
+// apply, e.g. live Hq=48) evaluates each row with 16 lanes of one uint4 (8 BF16)
+// each: per-lane fma.rn.f32x2 accumulation over the four BF162 pairs in the
+// fixed order acc0 = fma(ap[0],sp[0]) then ap[1], acc1 = fma(ap[2],sp[2]) then
+// ap[3], sum=(acc0.x+acc0.y)+(acc1.x+acc1.y), then an xor tree over 8,4,2,1.
+// H36ScanTileAndChoose streams heads on half-warps of 16 lanes, so the same
+// per-lane sum and xor tree gives the identical reduction. The host fuses only
+// when BackwardDeltaOnlyImpl would dispatch that exact DeltaVectorKernel
+// (bf16, Dv==128, 16B-aligned dy/saved, not the 32B-aligned fast_256 path);
+// every other shape stays on baseline mode 0.
+__device__ __forceinline__ float2 H36DeltaFma2(float2 a, float2 b, float2 c) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__) >= 1000 && (__CUDA_ARCH__) < 1200
+  unsigned long long pa = *reinterpret_cast<unsigned long long*>(&a);
+  unsigned long long pb = *reinterpret_cast<unsigned long long*>(&b);
+  unsigned long long pc = *reinterpret_cast<unsigned long long*>(&c);
+  unsigned long long pr;
+  asm("fma.rn.f32x2 %0, %1, %2, %3;" : "=l"(pr) : "l"(pa), "l"(pb), "l"(pc));
+  return *reinterpret_cast<float2*>(&pr);
+#else
+  return make_float2(fmaf(a.x, b.x, c.x), fmaf(a.y, b.y, c.y));
+#endif
+}
+
+__device__ __forceinline__ float H36DeltaDotU4(const uint4& au, const uint4& su) {
+  const __nv_bfloat162* ap = reinterpret_cast<const __nv_bfloat162*>(&au);
+  const __nv_bfloat162* sp = reinterpret_cast<const __nv_bfloat162*>(&su);
+  float2 acc0 =
+      H36DeltaFma2(__bfloat1622float2(ap[0]), __bfloat1622float2(sp[0]), make_float2(0.f, 0.f));
+  float2 acc1 =
+      H36DeltaFma2(__bfloat1622float2(ap[2]), __bfloat1622float2(sp[2]), make_float2(0.f, 0.f));
+  acc0 = H36DeltaFma2(__bfloat1622float2(ap[1]), __bfloat1622float2(sp[1]), acc0);
+  acc1 = H36DeltaFma2(__bfloat1622float2(ap[3]), __bfloat1622float2(sp[3]), acc1);
+  return (acc0.x + acc0.y) + (acc1.x + acc1.y);
+}
+
+__device__ __forceinline__ float H36DeltaHalfWarpSum(const uint4& dy, const uint4& o) {
+  float sum = H36DeltaDotU4(dy, o);
+#pragma unroll
+  for (int off = 8; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+  return sum;
+}
+
+#include "flash_sca/native/h36_stream_scan.cuh"
+
 // Per-(b, kt) KV max-abs + non-finite bit scan: stores [B, Hkv, nkt, 2] where each entry is
 // (max_finite_bf16_abs << 16) | has_nonfinite_bit, plus packed per-row [B, Hkv, total_length]
 // (max_finite_bf16_abs_v << 16) | max_finite_bf16_abs_k (fits in L2 so H36ScanTileAndChoose
@@ -391,6 +436,9 @@ struct H36ScanSmem {
     } kv;
     struct {
       uint16_t do_mag[32][128];
+#if SCA_H36_FUSE_DELTA
+      float delta[32][128];
+#endif
     } d;
   } work;
 };
@@ -629,9 +677,186 @@ __device__ __noinline__ void H36ScanGeneralDo(
   __syncthreads();
 }
 
+#if SCA_H36_FUSE_DELTA
+// Fused Delta for the non-vectorized H36ScanTileAndChoose paths (mixed live rows,
+// partial tail tiles, unaligned dO, or head chunks not a multiple of 16). Covers
+// every head in the chunk and every row (rows beyond q_length resolve to 0 and
+// are skipped by the coalesced store). Uses the same 16-lane uint4 dot and
+// 8,4,2,1 xor tree as DeltaVectorKernel<E,16,true>.
+__device__ __noinline__ void H36DeltaGeneralChunk(
+    const Params& p, int b, int64_t r0, int h0, int count_h, H36ScanSmem* sm) {
+  const int t = threadIdx.x;
+  const int sw = t >> 4;
+  const int col = t & 15;
+  const int Hq = p.query_heads;
+  const auto* __restrict__ dy_vec = static_cast<const uint4*>(p.dy);
+  const auto* __restrict__ o_vec = static_cast<const uint4*>(p.saved);
+  const auto* dy_sc = static_cast<const unsigned short*>(p.dy);
+  const auto* o_sc = static_cast<const unsigned short*>(p.saved);
+  const bool aligned = !p.saved_fp32 &&
+      ((reinterpret_cast<uintptr_t>(p.dy) & 15u) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(p.saved) & 15u) == 0u);
+  const int npass = (count_h > 16) ? 2 : 1;
+  for (int pass = 0; pass < npass; ++pass) {
+    const int lh = sw + pass * 16;
+    const bool active = lh < count_h;
+    const int hq = h0 + lh;
+    for (int r = 0; r < 128; ++r) {
+      uint4 a = make_uint4(0u, 0u, 0u, 0u);
+      uint4 s = make_uint4(0u, 0u, 0u, 0u);
+      if (active && ((r0 + r) < p.q_length)) {
+        if (aligned) {
+          const int64_t idx = ((int64_t(b) * p.q_length + r0 + r) * Hq + hq) * 16 + col;
+          a = __ldg(dy_vec + idx);
+          s = __ldg(o_vec + idx);
+        } else {
+          const int64_t base =
+              (((int64_t(b) * p.q_length + r0 + r) * Hq + hq) * 128) + col * 8;
+          a.x = unsigned(dy_sc[base + 0]) | (unsigned(dy_sc[base + 1]) << 16);
+          a.y = unsigned(dy_sc[base + 2]) | (unsigned(dy_sc[base + 3]) << 16);
+          a.z = unsigned(dy_sc[base + 4]) | (unsigned(dy_sc[base + 5]) << 16);
+          a.w = unsigned(dy_sc[base + 6]) | (unsigned(dy_sc[base + 7]) << 16);
+          s.x = unsigned(o_sc[base + 0]) | (unsigned(o_sc[base + 1]) << 16);
+          s.y = unsigned(o_sc[base + 2]) | (unsigned(o_sc[base + 3]) << 16);
+          s.z = unsigned(o_sc[base + 4]) | (unsigned(o_sc[base + 5]) << 16);
+          s.w = unsigned(o_sc[base + 6]) | (unsigned(o_sc[base + 7]) << 16);
+        }
+      }
+      const float sum = H36DeltaHalfWarpSum(a, s);
+      if (active && col == 0) sm->work.d.delta[lh][r] = sum;
+    }
+  }
+}
+#endif
+
+// On complete 16-head chunks let each half-warp stream one head, several
+// rows ahead. Do not mix the two heads in the reduction: independent flags
+// and finite maxima are part of the H36 per-row isolation contract.
+#ifndef SCA_H36_DO_ILP
+#define SCA_H36_DO_ILP 4
+#endif
+#ifndef SCA_H36_DO_PACKED
+#define SCA_H36_DO_PACKED 1
+#endif
+#if SCA_H36_STREAM_DO
+__device__ __forceinline__ unsigned H36DoAbsMax2(unsigned x, unsigned y) {
+  unsigned r;
+  // No FTZ; non-finites must win, including NaNs. Sign ignored below.
+  asm("max.NaN.xorsign.abs.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(x), "r"(y));
+  return r;
+}
+
+__device__ __forceinline__ unsigned H36DoMagnitude(uint4 x, unsigned& nf) {
+#if SCA_H36_DO_PACKED
+  const unsigned m = H36DoAbsMax2(H36DoAbsMax2(x.x, x.y), H36DoAbsMax2(x.z, x.w)) & 0x7fff7fffu;
+  const unsigned a = max(m & 0xffffu, m >> 16);
+  if (a < 0x7f80u) return a;
+  // As in the general path, report non-finites, but use the maximum
+  // over just the finite entries (possibly zero) to choose the shift.
+  nf = 1u;
+  return H36AbsBf16U4(x);
+#else
+  return H36AbsBf16U4WithNf(x, nf);
+#endif
+}
+
+template<int ILP, bool kDelta>
+__device__ __forceinline__ void H36StreamDo16(const uint4* __restrict__ base,
+    const uint4* __restrict__ obase, int64_t stride, int h, int64_t tile_hq_base, int off,
+    const FusedCohortScratch& s, H36ScanSmem& sm) {
+  static_assert(ILP >= 1 && 128 % ILP == 0);
+  const int t = threadIdx.x;
+  const int sw = t >> 4;
+  unsigned nf = 0;
+  for (int r = 0; r < 128; r += ILP) {
+    uint4 x[ILP];
+#pragma unroll
+    for (int i = 0; i < ILP; ++i) x[i] = __ldg(base + int64_t(r+i) * stride + t);
+    if constexpr (kDelta) {
+#if SCA_H36_FUSE_DELTA
+      uint4 y[ILP];
+#pragma unroll
+      for (int i = 0; i < ILP; ++i) y[i] = __ldg(obase + int64_t(r+i) * stride + t);
+#pragma unroll
+      for (int i = 0; i < ILP; ++i) {
+        const float dsum = H36DeltaHalfWarpSum(x[i], y[i]);
+        if (!(t & 15)) sm.work.d.delta[off+sw][r+i] = dsum;
+      }
+#endif
+    }
+#pragma unroll
+    for (int i = 0; i < ILP; ++i) {
+      const unsigned a = H36DoMagnitude(x[i], nf);
+      const unsigned lo = __reduce_max_sync(0xffffffffu, (sw & 1) ? 0u : a);
+      const unsigned hi = __reduce_max_sync(0xffffffffu, (sw & 1) ? a : 0u);
+      if (!(t & 15)) sm.work.d.do_mag[off+sw][r+i] = uint16_t((sw & 1) ? hi : lo);
+    }
+  }
+  const unsigned any = __ballot_sync(0xffffffffu, nf != 0);
+  if (!(t & 15)) {
+    const bool special = ((any >> (t & 16)) & 0xffffu) != 0;
+    s.h36_do_nf[tile_hq_base + h + sw] = special;
+    if (special) atomicOr(s.h36_any_special, 1u);
+  }
+}
+
+#if SCA_H36_FUSE_DELTA
+// Masked/tail variant of H36StreamDo16 for whole 16-head streams whose query
+// tile is mixed-live or clipped by q_length. Rows inside the tile use the same
+// 16-lane dO magnitude and exact missing-Delta reduction as the general path;
+// rows past q_length read as zero (matching H36ScanGeneralDo and
+// H36DeltaGeneralChunk) and never set the non-finite flag.
+template<int ILP>
+__device__ __forceinline__ void H36StreamDo16Tail(
+    const uint4* __restrict__ base, const uint4* __restrict__ obase, int64_t stride,
+    int h, int64_t tile_hq_base, int off, int rows_valid,
+    const FusedCohortScratch& s, H36ScanSmem& sm) {
+  static_assert(ILP >= 1 && 128 % ILP == 0);
+  const int t = threadIdx.x;
+  const int sw = t >> 4;
+  const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+  unsigned nf = 0;
+  for (int r = 0; r < 128; r += ILP) {
+    uint4 x[ILP];
+    uint4 y[ILP];
+#pragma unroll
+    for (int i = 0; i < ILP; ++i) {
+      const int rr = r + i;
+      if (rr < rows_valid) {
+        x[i] = __ldg(base + int64_t(rr) * stride + t);
+        y[i] = __ldg(obase + int64_t(rr) * stride + t);
+      } else {
+        x[i] = zero4;
+        y[i] = zero4;
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < ILP; ++i) {
+      const float dsum = H36DeltaHalfWarpSum(x[i], y[i]);
+      if (!(t & 15)) sm.work.d.delta[off+sw][r+i] = dsum;
+    }
+#pragma unroll
+    for (int i = 0; i < ILP; ++i) {
+      const unsigned a = H36DoMagnitude(x[i], nf);
+      const unsigned lo = __reduce_max_sync(0xffffffffu, (sw & 1) ? 0u : a);
+      const unsigned hi = __reduce_max_sync(0xffffffffu, (sw & 1) ? a : 0u);
+      if (!(t & 15)) sm.work.d.do_mag[off+sw][r+i] = uint16_t((sw & 1) ? hi : lo);
+    }
+  }
+  const unsigned any = __ballot_sync(0xffffffffu, nf != 0);
+  if (!(t & 15)) {
+    const bool special = ((any >> (t & 16)) & 0xffffu) != 0;
+    s.h36_do_nf[tile_hq_base + h + sw] = special;
+    if (special) atomicOr(s.h36_any_special, 1u);
+  }
+}
+#endif
+#endif
+
 __global__ void __launch_bounds__(256, 5) H36ScanTileAndChoose(
-    const __grid_constant__ Params p, const __grid_constant__ FusedCohortScratch s) {
-  constexpr int kHkChunk = 8;
+    const __grid_constant__ Params p, const __grid_constant__ FusedCohortScratch s,
+    int fuse_delta) {
+  constexpr int kHkChunk = kH36KvChunk;
   const int qt = blockIdx.x;
   const int b = blockIdx.y;
   const int t = threadIdx.x;
@@ -676,6 +901,20 @@ __global__ void __launch_bounds__(256, 5) H36ScanTileAndChoose(
     for (int i = t; i < Hq * 32; i += 256) {
       std::memcpy(s.h36_shifts + tile_hq_base * 128 + i * 4, &zero_u32, sizeof(zero_u32));
     }
+#if SCA_H36_FUSE_DELTA
+    // All-dead query tile: its rows are masked/zeroed downstream, but still write
+    // p.delta for every row so no row is left uninitialized for K2Core's loads.
+    if (fuse_delta != 0 && p.delta_source == DeltaSource::kCompute) {
+      const int rows_valid = static_cast<int>(min(int64_t(128), p.q_length - r0));
+      for (int idx = t; idx < Hq * 128; idx += 256) {
+        const int hq = idx >> 7;
+        const int r = idx & 127;
+        if (r < rows_valid) {
+          p.delta[(int64_t(b) * Hq + hq) * p.q_length + r0 + r] = 0.f;
+        }
+      }
+    }
+#endif
     return;
   }
 
@@ -702,6 +941,14 @@ __global__ void __launch_bounds__(256, 5) H36ScanTileAndChoose(
   const int col_u4 = t & 15;
   const int sw = t >> 4;
   const int G = static_cast<int>(p.group);
+#if SCA_H36_FUSE_DELTA
+  // Missing Delta (computed here) vs supplied Delta (read from p.delta; O is never read).
+  const bool compute_delta = (fuse_delta != 0) && (p.delta_source == DeltaSource::kCompute);
+#else
+  const bool compute_delta = false;
+  (void)fuse_delta;
+  (void)compute_delta;
+#endif
 
   for (int hk0 = 0; hk0 < Hkv; hk0 += kHkChunk) {
     const int count_hk = min(kHkChunk, Hkv - hk0);
@@ -795,9 +1042,47 @@ __global__ void __launch_bounds__(256, 5) H36ScanTileAndChoose(
     const bool dy_aligned = (reinterpret_cast<uintptr_t>(p.dy) & 15u) == 0;
     for (int h0 = hq_start; h0 < hq_end; h0 += 32) {
       const int count_h = min(32, hq_end - h0);
+#if SCA_H36_FUSE_DELTA
+      const bool o_aligned = ((reinterpret_cast<uintptr_t>(p.saved) & 15u) == 0u);
+      const bool fast_do = dy_aligned && (sm.sm_all_live != 0u) &&
+                           (r0 + 128 <= p.q_length) && (!compute_delta || o_aligned);
+#if SCA_H36_STREAM_DO
+      const bool whole16 = ((count_h & 15) == 0);
+      // Mixed-live or partial-tail whole 16-head chunks fuse the exact delta
+      // reduction into the same streamed dO pass instead of falling back to
+      // H36ScanGeneralDo + H36DeltaGeneralChunk.
+      const bool masked_do = compute_delta && !fast_do && dy_aligned && o_aligned && whole16;
+      const bool streamed_do = (fast_do && whole16) || masked_do;
+#else
+      const bool masked_do = false;
+      const bool streamed_do = false;
+#endif
+      if (fast_do) {
+#else
+      const bool masked_do = false;
       if (dy_aligned && (sm.sm_all_live != 0u) && (r0 + 128 <= p.q_length)) {
+#endif
         const auto* __restrict__ dy_vec = static_cast<const uint4*>(p.dy);
         const int64_t row_stride_u4 = int64_t(Hq) * 16;
+#if SCA_H36_STREAM_DO
+        if ((count_h & 15) == 0) {
+          for (int off = 0; off < count_h; off += 16) {
+            const uint4* base = dy_vec + (int64_t(b) * p.q_length + r0) * row_stride_u4 + int64_t(h0+off)*16;
+#if SCA_H36_FUSE_DELTA && SCA_H36_STREAM_DO
+            if (compute_delta) {
+              const auto* __restrict__ o_vec = static_cast<const uint4*>(p.saved);
+              const uint4* obase =
+                  o_vec + (int64_t(b) * p.q_length + r0) * row_stride_u4 + int64_t(h0+off)*16;
+              H36StreamDo16<SCA_H36_DO_ILP, true>(base, obase, row_stride_u4, h0+off,
+                                                  tile_hq_base, off, s, sm);
+            } else
+#endif
+              H36StreamDo16<SCA_H36_DO_ILP, false>(base, nullptr, row_stride_u4, h0+off,
+                                                   tile_hq_base, off, s, sm);
+          }
+          __syncthreads();
+        } else
+#endif
         if (count_h > 16) {
           // Single contiguous pass across all count_h <= 32 heads (exact 26245e7 HBM streaming pattern).
           const bool has1 = (16 + sw) < count_h;
@@ -880,12 +1165,49 @@ __global__ void __launch_bounds__(256, 5) H36ScanTileAndChoose(
             if (comb != 0u) atomicOr(s.h36_any_special, 1u);
           }
         }
+      } else if (masked_do) {
+#if SCA_H36_FUSE_DELTA && SCA_H36_STREAM_DO
+        const auto* __restrict__ dy_vec = static_cast<const uint4*>(p.dy);
+        const auto* __restrict__ o_vec = static_cast<const uint4*>(p.saved);
+        const int64_t row_stride_u4 = int64_t(Hq) * 16;
+        const int rows_valid = static_cast<int>(min(int64_t(128), p.q_length - r0));
+        const int64_t row_base_u4 = (int64_t(b) * p.q_length + r0) * row_stride_u4;
+        for (int off = 0; off < count_h; off += 16) {
+          const uint4* base = dy_vec + row_base_u4 + int64_t(h0 + off) * 16;
+          const uint4* obase = o_vec + row_base_u4 + int64_t(h0 + off) * 16;
+          if (rows_valid == 128) {
+            H36StreamDo16<SCA_H36_DO_ILP, true>(base, obase, row_stride_u4, h0 + off,
+                                                tile_hq_base, off, s, sm);
+          } else {
+            H36StreamDo16Tail<SCA_H36_DO_ILP>(base, obase, row_stride_u4, h0 + off,
+                                              tile_hq_base, off, rows_valid, s, sm);
+          }
+        }
+        __syncthreads();
+#endif
       } else {
         for (int sub = 0; sub < count_h; sub += 16) {
           H36ScanGeneralDo(p, s, b, r0, tile_hq_base, h0 + sub, min(16, count_h - sub),
                            sub, dy_aligned, &sm);
         }
       }
+#if SCA_H36_FUSE_DELTA
+      if (compute_delta && !streamed_do) {
+        H36DeltaGeneralChunk(p, b, r0, h0, count_h, &sm);
+        __syncthreads();
+      }
+      if (compute_delta) {
+        const int rows_valid = static_cast<int>(min(int64_t(128), p.q_length - r0));
+        for (int idx = t; idx < count_h * 128; idx += 256) {
+          const int lh = idx >> 7;
+          const int r = idx & 127;
+          if (r < rows_valid) {
+            p.delta[(int64_t(b) * Hq + h0 + lh) * p.q_length + r0 + r] =
+                sm.work.d.delta[lh][r];
+          }
+        }
+      }
+#endif
 
       // 256-way parallel coalesced delta+lse read + fast shift + shuffle-packed 32-bit global write.
       const int r_loc = t & 127;
@@ -899,7 +1221,16 @@ __global__ void __launch_bounds__(256, 5) H36ScanTileAndChoose(
           int sh = 0;
           if (sm.live[r_loc] != 0) {
             const int64_t lix = (int64_t(b) * Hq + hq) * p.q_length + r0 + r_loc;
+#if SCA_H36_FUSE_DELTA
+            float dval;
+            if (compute_delta) {
+              dval = sm.work.d.delta[lh][r_loc];
+            } else {
+              dval = p.delta[lix];
+            }
+#else
             const float dval = p.delta[lix];
+#endif
             const float lval = (p.lse_in != nullptr) ? p.lse_in[lix] : INFINITY;
             if ((__float_as_uint(lval) & 0x7fffffffu) >= 0x7b800000u) sp_lse = 1u;
             const unsigned kv_v = static_cast<unsigned>(sm.row_kv_v[d_hk][r_loc]) << 16;
@@ -1251,14 +1582,21 @@ __global__ __launch_bounds__(128) void BuildPairs(Params p, FusedCohortScratch s
 #endif
 }
 
-__global__ void BuildKtRanges(FusedCohortScratch s, int batch) {
-  const int i=blockIdx.x*blockDim.x+threadIdx.x;
-  if(i<batch*s.nkt) {
-    int first=s.nqt,last=-1;
-    for(int qt=0;qt<s.nqt;++qt) if(s.pairs[int64_t(i)*s.nqt+qt]>=0) {
-      first=min(first,qt);last=qt;
+__global__ void BuildKtRanges(FusedCohortScratch s, int batch, int group) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < batch * s.nkt) {
+    int first = s.nqt, last = -1, live = 0;
+    for (int qt = 0; qt < s.nqt; ++qt) if (s.pairs[int64_t(i) * s.nqt + qt] >= 0) {
+      first = min(first, qt);
+      last = qt;
+      ++live;
     }
-    s.ranges[2*i]=first;s.ranges[2*i+1]=last;
+    s.ranges[2 * i] = first;
+    s.ranges[2 * i + 1] = last;
+#if SCA_K2_ROUND_META
+    // Count admitted signs, not the closed interval: holes are legal.
+    if (s.round_counts()) s.round_counts()[i] = live * group;
+#endif
   }
 #if SCA_H14_PERSIST
   if(s.live_epoch_base && s.present_masks && i < s.nqt) {
@@ -1411,6 +1749,18 @@ cudaError_t LaunchH36ScanKv(const UmmaLaunchParams& launch, const FusedCohortScr
       !p.k.ptr || !p.v.ptr || (p.prev_length > 0 && (!p.prev_k.ptr || !p.prev_v.ptr))) {
     return cudaErrorInvalidValue;
   }
+#if SCA_H36_STREAM_KV
+  auto flat = [&](const Operand& op, int64_t len) {
+    return H36Contiguous(op, p.batch, len, p.kv_heads);
+  };
+  if (p.kv_heads == 8 && flat(p.k, p.k_length) && flat(p.v, p.k_length) &&
+      (!p.prev_length || (flat(p.prev_k, p.prev_length) && flat(p.prev_v, p.prev_length)))) {
+    constexpr int warps = 8, depth = 4;
+    H36ScanKvStream<warps, depth><<<dim3(unsigned(s.nkt) * 8, unsigned(p.batch)),
+                                     warps * 32, 0, stream>>>(p, s);
+    return cudaGetLastError();
+  }
+#endif
   const dim3 grid(unsigned(s.nkt), unsigned(p.batch));
   H36ScanKv<<<grid, 256, 0, stream>>>(p, s);
   return cudaGetLastError();
@@ -1427,6 +1777,16 @@ cudaError_t LaunchH36ScanQ(const UmmaLaunchParams& launch, const FusedCohortScra
     return cudaErrorInvalidValue;
   }
   const int64_t total_elems = p.batch * p.q_length * p.query_heads * 128;
+#if SCA_H36_STREAM_Q
+  constexpr int depth = 8;
+  constexpr int tile = depth * 256 * 8;
+  if (total_elems % tile == 0 && total_elems / tile <= INT_MAX &&
+      H36Contiguous(p.q, p.batch, p.q_length, p.query_heads)) {
+    H36ScanQStream<depth><<<unsigned(total_elems / tile), 256, 0, stream>>>(
+        static_cast<const uint4*>(p.q.ptr), s.h36_any_special);
+    return cudaGetLastError();
+  }
+#endif
   const int64_t need_blocks = (total_elems + 8191) / 8192;
   const unsigned blocks = static_cast<unsigned>(
       need_blocks < 1 ? 1 : (need_blocks > 592 ? 592 : need_blocks));
@@ -1438,17 +1798,18 @@ cudaError_t LaunchH36ScanQ(const UmmaLaunchParams& launch, const FusedCohortScra
 }
 
 cudaError_t LaunchH36TileScales(const UmmaLaunchParams& launch, const FusedCohortScratch& s,
-                                cudaStream_t stream) {
+                                cudaStream_t stream, bool fuse_delta) {
 #if SCA_H36_FP16_DQ
   const Params& p = launch.params;
   if (!H36MetaValid(p, s) || !s.h36_shifts || !s.h36_partials || !s.h36_do_nf ||
       !s.h36_row_kv || !s.h36_any_special ||
       !p.dy || !p.delta || !p.row_lo || !p.row_hi || !p.k.ptr || !p.v.ptr ||
-      (p.prev_length > 0 && (!p.prev_k.ptr || !p.prev_v.ptr))) {
+      (p.prev_length > 0 && (!p.prev_k.ptr || !p.prev_v.ptr)) ||
+      (fuse_delta && p.saved_fp32)) {
     return cudaErrorInvalidValue;
   }
   const dim3 grid(unsigned(s.nqt), unsigned(p.batch));
-  H36ScanTileAndChoose<<<grid, 256, 0, stream>>>(p, s);
+  H36ScanTileAndChoose<<<grid, 256, 0, stream>>>(p, s, fuse_delta ? 1 : 0);
   return cudaGetLastError();
 #else
   (void)launch; (void)s; (void)stream; return cudaSuccess;
@@ -1471,6 +1832,9 @@ cudaError_t LaunchFusedCohortMetadata(const UmmaLaunchParams& launch,
                                     cudaStream_t stream) {
   const Params& p = launch.params;
   if (!Valid(p, s)) return cudaErrorInvalidValue;
+#if SCA_K2_ROUND_META
+  if (s.round_counts() && s.nqt > INT_MAX / p.group) return cudaErrorInvalidValue;
+#endif
 #if (SCA_H14_ADAPTIVE || SCA_H36_RUNTIME_STRIPES) && !SCA_H14_PERSIST
   if (s.stripes == 1)
     BuildPairs<1><<<dim3(s.nqt, unsigned(p.batch)), 128, size_t(s.nkt) * sizeof(int), stream>>>(p, s);
@@ -1485,7 +1849,7 @@ cudaError_t LaunchFusedCohortMetadata(const UmmaLaunchParams& launch,
   if(s.ranges) {
     const int64_t n = (int64_t(p.batch) * s.nkt > int64_t(s.nqt))
         ? int64_t(p.batch) * s.nkt : int64_t(s.nqt);
-    BuildKtRanges<<<unsigned((n + 127) / 128), 128, 0, stream>>>(s, int(p.batch));
+    BuildKtRanges<<<unsigned((n + 127) / 128), 128, 0, stream>>>(s, int(p.batch), int(p.group));
   }
   return cudaGetLastError();
 }
