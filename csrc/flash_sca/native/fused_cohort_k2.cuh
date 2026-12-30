@@ -19,10 +19,24 @@ static_assert(K2_DOUBLE_DL == 0 || K2_DOUBLE_DL == 1);
 #define K2_BATCH_TMLD 0
 #endif
 static_assert(K2_BATCH_TMLD == 0 || K2_BATCH_TMLD == 1);
+#ifndef SCA_K2_TURN_SKEW
+#define SCA_K2_TURN_SKEW 1
+#endif
+static_assert(SCA_K2_TURN_SKEW == 0 || SCA_K2_TURN_SKEW == 1);
+#ifndef SCA_K2_PUB_ELECT
+#define SCA_K2_PUB_ELECT 1
+#endif
+static_assert(SCA_K2_PUB_ELECT == 0 || SCA_K2_PUB_ELECT == 1);
 #ifndef K2_LATE_ACQ
 #define K2_LATE_ACQ 1
 #endif
 static_assert(K2_LATE_ACQ == 0 || K2_LATE_ACQ == 1);
+// W95: keep the two H36 groups but move four AoS4 planes to group 1.
+#ifndef SCA_K2_PUB12
+#define SCA_K2_PUB12 1
+#endif
+static_assert(SCA_K2_PUB12 == 0 || SCA_K2_PUB12 == 1);
+static_assert(!SCA_K2_PUB12 || K2_LATE_ACQ, "keep acquisition after first ready");
 #ifndef K2_LATE_S
 #define K2_LATE_S 0
 #endif
@@ -33,6 +47,16 @@ static_assert(K2_LATE_S == 0 || K2_LATE_S == 1);
 #endif
 static_assert(SCA_H36_SEP_DS == 0 || SCA_H36_SEP_DS == 1);
 static_assert(!SCA_H36_SEP_DS || !K2_LATE_S, "H36 SEP_DS requires baseline S scheduling");
+// Fast K2 only. Independent switches for descriptor decode and single issue.
+#ifndef SCA_K2_PREDECODE
+#define SCA_K2_PREDECODE SCA_H36_SEP_DS
+#endif
+#ifndef SCA_K2_MMA_ELECT
+#define SCA_K2_MMA_ELECT SCA_H36_SEP_DS
+#endif
+static_assert(SCA_K2_PREDECODE == 0 || SCA_K2_PREDECODE == 1);
+static_assert(SCA_K2_MMA_ELECT == 0 || SCA_K2_MMA_ELECT == 1);
+static_assert(!SCA_K2_PREDECODE || SCA_H36_SEP_DS);
 #ifndef K2_SPIN_SLEEP
 #define K2_SPIN_SLEEP 16
 #endif
@@ -49,7 +73,7 @@ static_assert(!SCA_H36_FP16_DQ || SCA_H36_SEP_DS,
 static_assert(K2_CHUNK32 == 0 || K2_CHUNK32 == 1);
 static_assert(K2_PIPE == 0 || K2_PIPE == 1);
 static_assert(!SCA_H36_FP16_DQ || (K2_DUAL_PUBLISHER && K2_DUAL_PP16),
-              "H36 requires dual publisher and two 16KiB SO slices");
+              "H36 requires dual publisher and two SO slices");
 static_assert(!K2_DUAL_PUBLISHER || (K2_CHUNK32 == 1 && K2_PIPE == 0),
               "dual publisher requires per-round full completion");
 #ifdef K2_PERSIST_NOTURN
@@ -84,6 +108,28 @@ __device__ __forceinline__ int K2NextRound(const int* pairs, int group, int qt, 
   for (int nqt = qt - 1; nqt >= 0; --nqt) if (pairs[nqt] >= 0) return nqt;
   return -1;
 }
+
+#ifndef SCA_K2_BOUND_QT
+#define SCA_K2_BOUND_QT 1
+#endif
+static_assert(SCA_K2_BOUND_QT == 0 || SCA_K2_BOUND_QT == 1);
+
+// Advance a *live* fast round, including Pack's stats lookahead. BuildKtRanges
+// takes the min/max of pairs[qt] >= 0 for this same (batch, kt) before any
+// cohort runs. Nothing below qfirst can be live, but gaps inside are legal.
+// Null ranges use qfirst=0. The initial search still handles a dead qlast.
+__device__ __forceinline__ int K2NextFast(const int* pairs, int group, int qt,
+                                          int gh, int& ngh, int qfirst) {
+#if SCA_K2_BOUND_QT
+  if (gh + 1 < group) { ngh = gh + 1; return qt; }
+  ngh = 0;
+  for (int next = qt - 1; next >= qfirst; --next) if (pairs[next] >= 0) return next;
+  return -1;
+#else
+  return K2NextRound(pairs, group, qt, gh, ngh);
+#endif
+}
+
 __device__ __forceinline__ void K2PackSync() { asm volatile("barrier.sync 1, 256;" ::: "memory"); }
 __device__ __forceinline__ void K2DrainSync() { asm volatile("barrier.sync 2, 128;" ::: "memory"); }
 __device__ __forceinline__ void K2AllSync() { asm volatile("barrier.sync 0, 512;" ::: "memory"); }
@@ -405,6 +451,26 @@ __device__ __forceinline__ void K2CoreBodyFast(
     const UmmaLaunchParams& lp, const FusedCohortScratch& sc, int batch_arg, int hk_arg) {
   using E = __nv_bfloat16;
   using A = K2Plan;
+  // Warp 13 elects the same issuer with a full mask in every round. Its
+  // tcgen05.commit to DPF(r+1) covers ALL prior MMAs by that thread,
+  // including dQ and dK reading dS(r). Keep DSFree for other protocols.
+  constexpr bool dpf_covers_ds = !kPersist && SCA_K2_COUNT_MMA &&
+                                 SCA_H36_SEP_DS && SCA_K2_MMA_ELECT;
+#ifndef SCA_K2_DP_SLABS
+#define SCA_K2_DP_SLABS 1
+#endif
+  static_assert(SCA_K2_DP_SLABS == 0 || SCA_K2_DP_SLABS == 1);
+  constexpr bool dp_slabs = SCA_K2_DP_SLABS && dpf_covers_ds && SCA_K2_PREDECODE;
+  static_assert(!dp_slabs || (kTmaRows == 64 && A::Slab == 16384 && A::LG1 == A::LG0 + 1));
+  // One plane holds 128 rows of four halves each. The cut is in planes.
+  constexpr int first_planes = SCA_K2_PUB12 && SCA_H36_FP16_DQ && !kPersist ? 12 : 16;
+  constexpr int first_bytes = first_planes * 128 * sizeof(uint2);
+  // Drain first initializes ps[0..15]; the low group can never extend
+  // beyond that. Both groups are nonempty and bulk-aligned. The split is
+  // identical for every (qt, gh), including the last head at qfirst.
+  static_assert(first_planes > 0 && first_planes <= 16);
+  static_assert((first_bytes % 16) == 0 && (A::SO % 16) == 0);
+  static_assert(A::SO + 32 * 128 * sizeof(uint2) == A::Ctrl);
   const Params& p = lp.params;
   const uint32_t any_sp =
       ((sc.h36_any_special != nullptr) ? __ldg(sc.h36_any_special) : 1u) |
@@ -465,8 +531,30 @@ __device__ __forceinline__ void K2CoreBodyFast(
       const int qfirst = sc.ranges ? sc.ranges[(int64_t(batch) * sc.nkt + kt) * 2] : 0;
       const int qlast = sc.ranges ? sc.ranges[(int64_t(batch) * sc.nkt + kt) * 2 + 1] : sc.nqt - 1;
       int first_gh = 0;
+#if SCA_K2_COUNT_MMA
+      // Only warp 13 needs neither the query tile nor the head. Its first
+      // issue, successor test and terminal drain depend only on cardinality.
+      int first_qt = -1, rounds = 0;
+      if (warp == 13) {
+#if SCA_K2_ROUND_META
+        if (sc.ranges && sc.round_counts()) {
+          rounds = sc.round_counts()[int64_t(batch) * sc.nkt + kt];
+        } else
+#endif
+        {
+          // No room for the optional table or no ranges. Count once here.
+          int live = 0;
+          for (int q = qfirst; q <= qlast; ++q) live += pairs[q] >= 0;
+          rounds = live * int(p.group);  // nqt * group bounded before launch
+        }
+      } else if (qfirst <= qlast) {
+        first_qt = K2NextRound(pairs, p.group, qlast + 1, p.group - 1, first_gh);
+      }
+      if (warp == 13 ? rounds > 0 : first_qt >= 0) {
+#else
       const int first_qt = (qfirst <= qlast) ? K2NextRound(pairs, p.group, qlast + 1, p.group - 1, first_gh) : -1;
       if (first_qt >= 0) {
+#endif
         if (warp == 12) {
           if (lane == 0) {
             const CUtensorMap *km, *vm; int r0;
@@ -487,16 +575,75 @@ __device__ __forceinline__ void K2CoreBodyFast(
 #if SCA_H36_SEP_DS
               if (r > 0) MbarWait(bar(A::OFree0), (r - 1) & 1u);
 #endif
-              MbarArriveExpectTx(bar(A::LG0 + gst), 32768);
-              for (int s = 0; s < 2; ++s) for (int rr = 0; rr < 128; rr += kTmaRows)
-                TmaLoad4D(sg + gst * 32768 + s * A::Slab + rr * 128, &lp.maps.dy, bar(A::LG0 + gst), s * 64, hq, cqt * 128 + rr, batch);
+              if constexpr (dp_slabs) {
+                // Same four boxes. Both count 1. DQDrained is separate.
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                  const uint32_t ready = bar(A::LG0 + s);
+                  MbarArriveExpectTx(ready, A::Slab);
+#pragma unroll
+                  for (int rr = 0; rr < 128; rr += kTmaRows)
+                    TmaLoad4D(sg + s * A::Slab + rr * 128, &lp.maps.dy, ready,
+                              s * 64, hq, cqt * 128 + rr, batch);
+                }
+              } else {
+                MbarArriveExpectTx(bar(A::LG0 + gst), 32768);
+                for (int s = 0; s < 2; ++s) for (int rr = 0; rr < 128; rr += kTmaRows)
+                  TmaLoad4D(sg + gst * 32768 + s * A::Slab + rr * 128, &lp.maps.dy, bar(A::LG0 + gst), s * 64, hq, cqt * 128 + rr, batch);
+              }
               int ngh;
-              const int nqt = K2NextRound(pairs, p.group, cqt, cgh, ngh);
+              const int nqt = K2NextFast(pairs, p.group, cqt, cgh, ngh, qfirst);
               if (nqt < 0) break;
               cqt = nqt; cgh = ngh;
             }
           }
         } else if (warp == 13) {
+          // Every thread in warp 13 executes these sites, including in the
+          // uniform nqt branch. Full-mask election is deterministic (PTX
+          // elect.sync); issue the entire group and its commit(s) together.
+          auto issuer = [&]() {
+#if SCA_K2_MMA_ELECT
+            return ElectOne();
+#else
+            return lane == 0;
+#endif
+          };
+#if SCA_K2_PREDECODE
+          // Only Q alternates in SEP_DS. Decode once in 16-byte units,
+          // including the dynamic SMEM base. Neither stage nor K-step
+          // offsets can carry past the descriptor's 14-bit start field:
+          // V is last at 160 KiB, within a <256 KiB shared address space.
+          const uint32_t base = uint32_t(MakeSmemDesc(SmemAddr(sm)).value);
+          const uint32_t vd = base + A::V / 16, dp_gd = base + A::G / 16;
+          const uint32_t kd = base + A::K / 16;
+          const uint32_t qs = base + A::Q / 16;
+          const uint32_t qk = uint32_t(MakeSmemDesc(SmemAddr(sq), A::Slab / 16, 64).value);
+          auto desc = [](uint32_t lo) {
+            return (MakeSmemDesc(0).value & 0xffffffff00000000ull) | lo;
+          };
+          auto issue_s = [&](uint32_t qd) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+              const int off = ((k / 4) * A::Slab + (k % 4) * 32) / 16;
+              MmaSsRaw(tb + 256, desc(kd + off), desc(qd + off), sid, k != 0);
+            }
+          };
+          auto issue_dp = [&](uint32_t phase) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+              if constexpr (dp_slabs) {
+                if (k == 4) {
+                  // Only the elected issuer waits; it also issues dV and OFree.
+                  MbarWait(bar(A::LG1), phase);
+                  TmemFenceAfterSync();
+                }
+              }
+              const int off = ((k / 4) * A::Slab + (k % 4) * 32) / 16;
+              MmaSsRaw(tb + 384, desc(vd + off), desc(dp_gd + off), sid, k != 0);
+            }
+            MmaCommitRaw(bar(A::DPF));
+          };
+#else
           const uint64_t kd = MakeSmemDesc(SmemAddr(sk)).value;
           const uint64_t vd = MakeSmemDesc(SmemAddr(sv)).value;
           auto issue_s = [&](int st) {
@@ -515,19 +662,38 @@ __device__ __forceinline__ void K2CoreBodyFast(
               MmaSsRaw(tb + 384, vd + off, gd + off, sid, k != 0);
             }
           };
+          const int qs = 0;
+#endif
           MbarWait(bar(A::KV), 0);
           MbarWait(bar(A::LQ0), 0); TmemFenceAfterSync(); __syncwarp();
-          if (lane == 0) { issue_s(0); MmaCommitRaw(bar(A::SF)); }
+          if (issuer()) { issue_s(qs); MmaCommitRaw(bar(A::SF)); }
           MbarWait(bar(A::LG0), 0); TmemFenceAfterSync(); __syncwarp();
-          if (lane == 0) { issue_dp(0); MmaCommitRaw(bar(A::DPF)); }
-          int cqt = first_qt, cgh = first_gh;
+#if SCA_K2_PREDECODE
+          if (issuer()) issue_dp(0);
+#else
+          if (issuer()) { issue_dp(0); MmaCommitRaw(bar(A::DPF)); }
+#endif
+          [[maybe_unused]] int cqt = first_qt, cgh = first_gh;
           for (int r = 0;; ++r) {
+#if SCA_K2_COUNT_MMA
+            // Warp 13 uses only the sign of nqt: each admitted qt contributes
+            // exactly group rounds. The legacy cursor assignments below are dead.
+            const int nqt = r + 1 < rounds ? 0 : -1;
+            const int ngh = 0;
+#else
             int ngh;
-            const int nqt = K2NextRound(pairs, p.group, cqt, cgh, ngh);
+            const int nqt = K2NextFast(pairs, p.group, cqt, cgh, ngh, qfirst);
+#endif
             const int st = r & 1, ph = r & 1, st1 = (r + 1) & 1;
             const uint32_t sph1 = ((r + 1) / 2) & 1u;
+#if SCA_K2_PREDECODE
+            const uint32_t qs_next = qs + st1 * (32768 / 16);
+            const uint32_t qk_cur = qk + st * (32768 / 16);
+#else
+            const int qs_next = st1;
+#endif
             MbarWait(bar(A::PF), ph); TmemFenceAfterSync(); __syncwarp();
-            if (lane == 0) {
+            if (issuer()) {
               const uint64_t gd = MakeSmemDesc(SmemAddr(sg + (SCA_H36_SEP_DS ? 0 : st * 32768)), A::Slab / 16, 64).value;
 #pragma unroll
               for (int k = 0; k < 8; ++k) MmaTsRaw(tb + 128, tb + kvr128::PackedCol(256, k), gd + k * 128, gid, r != 0 || k != 0);
@@ -536,25 +702,32 @@ __device__ __forceinline__ void K2CoreBodyFast(
 #if SCA_H36_SEP_DS
             if (nqt >= 0) {
               MbarWait(bar(A::LQ0 + st1), sph1); TmemFenceAfterSync(); __syncwarp();
-              if (lane == 0) { issue_s(st1); MmaCommitRaw(bar(A::SF)); }
+              if (issuer()) { issue_s(qs_next); MmaCommitRaw(bar(A::SF)); }
             }
             MbarWait(bar(A::DSF), ph); TmemFenceAfterSync(); __syncwarp();
-            if (lane == 0) {
+            if (issuer()) {
               IssueDq(tb + 384, sm + A::DS, sk, fmt);
               MmaCommitRaw(bar(A::DQReady));
               const uint64_t dsd = MakeSmemDesc(SmemAddr(sm + A::DS)).value;
+#if !SCA_K2_PREDECODE
               const uint64_t qd = MakeSmemDesc(SmemAddr(sq + st * 32768), A::Slab / 16, 64).value;
+#endif
 #pragma unroll
               for (int k = 0; k < 8; ++k) {
                 const int aoff = ((k / 4) * A::Slab + (k % 4) * 32) / 16;
+#if SCA_K2_PREDECODE
+                MmaSsRaw(tb, dsd + aoff, desc(qk_cur + k * 128), gid, r != 0 || k != 0);
+#else
                 MmaSsRaw(tb, dsd + aoff, qd + k * 128, gid, r != 0 || k != 0);
+#endif
               }
-              MmaCommitRaw(bar(A::DSFree));
+              if constexpr (!dpf_covers_ds) MmaCommitRaw(bar(A::DSFree));
               MmaCommitRaw(bar(A::QFree0 + st));
             }
             if (nqt < 0) {
+              // No next DPF. QFree follows dK and drains each used Q slot.
               MbarWait(bar(A::OFree0), ph);
-              MbarWait(bar(A::DSFree), ph);
+              if constexpr (!dpf_covers_ds) MbarWait(bar(A::DSFree), ph);
               MbarWait(bar(A::QFree0 + st), (r / 2) & 1u);
               if (r >= 1) MbarWait(bar(A::QFree0 + ((r - 1) & 1)), ((r - 1) / 2) & 1u);
               MbarWait(bar(A::DQDrained), ph);
@@ -562,7 +735,11 @@ __device__ __forceinline__ void K2CoreBodyFast(
             }
             MbarWait(bar(A::DQDrained), ph);
             MbarWait(bar(A::LG0), (r + 1) & 1u); TmemFenceAfterSync(); __syncwarp();
-            if (lane == 0) { issue_dp(0); MmaCommitRaw(bar(A::DPF)); }
+#if SCA_K2_PREDECODE
+            if (issuer()) issue_dp((r + 1) & 1u);
+#else
+            if (issuer()) { issue_dp(0); MmaCommitRaw(bar(A::DPF)); }
+#endif
 #elif K2_LATE_S
             MbarWait(bar(A::DSF), ph); TmemFenceAfterSync(); __syncwarp();
             if (lane == 0) {
@@ -624,14 +801,25 @@ __device__ __forceinline__ void K2CoreBodyFast(
           }
 #if K2_DUAL_PUBLISHER
         } else if (warp == 14 || warp == 15) {
-          if (lane == 0) {
+          // The CTA ticket and immutable pair scan make first_qt warp-uniform.
+          // Both parity issuers advance the same bounded cursor as Drain,
+          // including the other parity's rounds, so (r >> 1) selects the
+          // same ready phase even across holes in [qfirst, qlast].
+          // Elect once per live task in each full publisher warp. Bulk groups
+          // are per thread: keep both issues, commits, read waits, full wait
+          // and turn release on that same lane, not separate elections.
+          // The read waits permit recycling SO only. Even if the next
+          // round uses a different publisher warp, the successor of the
+          // current ordinal must observe the full wait_group 0 via Release.
+          constexpr bool elect_pub = SCA_K2_PUB_ELECT && SCA_H36_FP16_DQ && !kPersist;
+          if (elect_pub ? ElectOne() : lane == 0) {
             const int parity = warp - 14;
             int cqt = first_qt, cgh = first_gh;
             const int stripe = kt % Stripes;
             const uint32_t rdy0 = bar(A::SliceReady00 + parity * 2);
             const uint32_t rdy1 = bar(A::SliceReady00 + parity * 2 + 1);
             float* so0 = reinterpret_cast<float*>(sm + A::SO);
-            float* so1 = reinterpret_cast<float*>(sm + A::SO + 16384);
+            float* so1 = reinterpret_cast<float*>(sm + A::SO + first_bytes);
             for (int r = 0;; ++r) {
               if ((r & 1) == parity) {
                 const int pair = pairs[cqt];
@@ -650,6 +838,17 @@ __device__ __forceinline__ void K2CoreBodyFast(
                   while (Acquire(ep) != my_epoch) { if (++esp >= 4) __nanosleep(16); }
                 }
                 int* turn = sc.turns + slot_id * turn_slot_stride + (stripe * sc.nqt + cqt) * p.group + cgh;
+                if constexpr (SCA_K2_TURN_SKEW && !kPersist) {
+                  // Odd multiply permutes complete 256-word blocks of initialized
+                  // turns. Nearby heads/tiles then poll different sectors. The
+                  // dQ destination, ordinal and order of publication are unchanged.
+                  // Only for whole blocks per stripe. InitCohort clears all
+                  // those words and no other consumer indexes them while live.
+                  if ((ep_slot_stride & 255) == 0) {
+                    const unsigned word = (stripe * sc.nqt + cqt) * p.group + cgh;
+                    turn = sc.turns + ((word & ~255u) | ((97u * word) & 255u));
+                  }
+                }
 #if SCA_H36_FP16_DQ
                 __half* dst_base = reinterpret_cast<__half*>(sc.dq) + slot_id * dq_slot_stride
                     + ((int64_t(stripe) * sc.nqt + cqt) * p.group + cgh) * 16384;
@@ -677,9 +876,9 @@ __device__ __forceinline__ void K2CoreBodyFast(
                   }
                 }
 #endif
-                H36PubChunk<16384>(dst_base, so0, first);
+                H36PubChunk<first_bytes>(dst_base, so0, first);
                 MbarWait(rdy1, (r >> 1) & 1u);
-                H36PubChunk<16384>(dst_base + 8192, so1, first);
+                H36PubChunk<32768 - first_bytes>(dst_base + first_bytes / 2, so1, first);
                 asm volatile("cp.async.bulk.wait_group.read 1;" ::: "memory");
                 dvpipe::MbarArrive(bar(A::SliceFree0));
                 asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
@@ -765,7 +964,7 @@ __device__ __forceinline__ void K2CoreBodyFast(
                 }
               }
               int ngh;
-              const int nqt = K2NextRound(pairs, p.group, cqt, cgh, ngh);
+              const int nqt = K2NextFast(pairs, p.group, cqt, cgh, ngh, qfirst);
               if (nqt < 0) break;
               cqt = nqt; cgh = ngh;
             }
@@ -823,21 +1022,25 @@ __device__ __forceinline__ void K2CoreBodyFast(
             dvpipe::MbarArrive(bar(A::DQDrained));
             const int pub_id = r & 1;
 #if SCA_H36_FP16_DQ
+            // Pack the same two halves; ps[first_planes..15] from the first
+            // survives in registers until the second SliceFree permits stores.
+            uint2 ps[32];
             auto push_fp16_slice = [&](int b_idx, const float (&va)[32], const float (&vb)[32]) {
-              uint2 ps[16];
 #pragma unroll
               for (int x = 0; x < 32; x += 4) {
-                ps[x / 4] = make_uint2(
+                ps[16 * b_idx + x / 4] = make_uint2(
                     H36Pack2(va[x], va[x + 1], inv_scale),
                     H36Pack2(va[x + 2], va[x + 3], inv_scale));
-                ps[8 + x / 4] = make_uint2(
+                ps[16 * b_idx + 8 + x / 4] = make_uint2(
                     H36Pack2(vb[x], vb[x + 1], inv_scale),
                     H36Pack2(vb[x + 2], vb[x + 3], inv_scale));
               }
               if (r > 0) MbarWait(bar(A::SliceFree0 + b_idx), (r - 1) & 1u);
-              uint2* dst_so = reinterpret_cast<uint2*>(sm + A::SO + b_idx * 16384);
+              uint2* dst_so = reinterpret_cast<uint2*>(sm + A::SO);
+              const int begin = b_idx == 0 ? 0 : first_planes;
+              const int end = b_idx == 0 ? first_planes : 32;
 #pragma unroll
-              for (int k = 0; k < 16; ++k) dst_so[k * 128 + row_d] = ps[k];
+              for (int k = begin; k < end; ++k) dst_so[k * 128 + row_d] = ps[k];
               FenceProxyAsyncShared();
               dvpipe::MbarArrive(bar(A::SliceReady00 + pub_id * 2 + b_idx));
             };
@@ -930,7 +1133,7 @@ __device__ __forceinline__ void K2CoreBodyFast(
             }
           }
           int ngh;
-          const int nqt = K2NextRound(pairs, p.group, cqt, cgh, ngh);
+          const int nqt = K2NextFast(pairs, p.group, cqt, cgh, ngh, qfirst);
           if (nqt < 0) break;
           cqt = nqt; cgh = ngh;
         }
@@ -999,7 +1202,7 @@ __device__ __forceinline__ void K2CoreBodyFast(
             const int st = round & 1;
             float* dl = dl_base + (K2_DOUBLE_DL ? (st * 128) : 0);
             int ngh;
-            const int nqt = K2NextRound(pairs, p.group, qt, gh, ngh);
+            const int nqt = K2NextFast(pairs, p.group, qt, gh, ngh, qfirst);
             if (tid < 128) {
               nl[tid] = isfinite(raw_l) ? -raw_l * pt::kLog2e : -INFINITY;
               dl[tid] = raw_d;
@@ -1043,7 +1246,10 @@ __device__ __forceinline__ void K2CoreBodyFast(
               else kvr128::DsStage<E, true>(pe[blk], dp, dl + q0, vm[blk], dsv[blk]);
             }
 #if SCA_H36_SEP_DS
-            if (round > 0) MbarWait(bar(A::DSFree), (round - 1) & 1u);
+            // Every Pack thread acquired this round's DPF before loading dP.
+            if constexpr (!dpf_covers_ds) {
+              if (round > 0) MbarWait(bar(A::DSFree), (round - 1) & 1u);
+            }
 #else
             MbarWait(bar(A::OFree0 + st), sph);
 #endif
